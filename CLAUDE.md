@@ -38,6 +38,9 @@ undo the redesign.
 - `probe/` — measures one IP: latency (time to first byte) or speed (sustained
   bytes/sec). Forces the dial target while keeping the URL's host for SNI and
   the Host header.
+- `engine/` — wires the three together: `Initialize` (blocks), `Start` (runs
+  scan/patrol/recruit), `LatencyTransport()` / `SpeedTransport()`. Every
+  measurement is gate-checked twice: before probing and before recording.
 
 ## Key Design Decisions
 

@@ -94,8 +94,10 @@ Implemented so far:
   Pure data: no I/O, no goroutines, no clocks.
 - [`netgate/`](../netgate/) — the reachability gate. Gates measurement only.
 - [`probe/`](../probe/) — one-IP latency and speed measurement.
+- [`engine/`](../engine/) — scheduling and the two transports.
 
-Everything below is still design.
+Everything below describes the same behaviour; the API sketches are now the
+real signatures.
 
 ### Scan
 

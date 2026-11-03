@@ -17,7 +17,7 @@ with vocabulary in [CONTEXT.md](CONTEXT.md) and decisions in
 | `pool/` | implemented — `ScoredIP` store, CF address pools, CIDR sampling |
 | `netgate/` | implemented — reachability gate (ADR-0002) |
 | `probe/` | implemented — latency and speed probes |
-| `engine/` | not started — scan / patrol / recruit scheduling |
+| `engine/` | implemented — initialization, scan / patrol / recruit, transports |
 
 `pool/` is pure data: no I/O, no goroutines started, no clocks. It is safe to
 use before any of the network-facing packages exist.
