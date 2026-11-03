@@ -35,7 +35,7 @@ func main() {
 		topN       = flag.Int("top", 3, "how many of the best IPs a transport selects from")
 		seed       = flag.Int("seed", 10, "latency results initialization gathers before it stops")
 		speedSeed  = flag.Int("speed-seed", 3, "bootstrap IPs to speed-probe during initialization")
-		scan       = flag.Int("scan", 0, "address pools to scan after initializing")
+		scan       = flag.Int("scan", 0, "candidate budget for one scan after initializing")
 		timeout    = flag.Duration("timeout", 60*time.Second, "overall deadline")
 		asJSON     = flag.Bool("json", false, "emit JSON instead of a table")
 	)
@@ -136,15 +136,15 @@ func report(eng *engine.Engine, gate *netgate.Gate, elapsed time.Duration, asJSO
 }
 
 // collect turns both pools into report rows, best first. Scores are converted
-// back into the unit an operator thinks in: a latency score of 1000-ms is a
-// millisecond figure, a speed score is already bytes per second.
+// back into the unit an operator thinks in: a latency score is 1e6/ms, so
+// inverting it recovers milliseconds; a speed score is already bytes per second.
 func collect(eng *engine.Engine) (latency, speed []reportRow) {
 	for _, e := range bestFirst(eng.LatencyPool().All()) {
 		latency = append(latency, reportRow{
 			IP:        e.IP,
 			Pool:      uint32(e.PoolID),
 			Score:     e.Score,
-			LatencyMS: 1000 - e.Score,
+			LatencyMS: 1e6 / e.Score,
 		})
 	}
 	for _, e := range bestFirst(eng.SpeedPool().All()) {

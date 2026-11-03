@@ -6,11 +6,9 @@ Zero external dependencies. Lock-free pool management via immutable snapshots + 
 
 Also includes `cf-tunnel`, a TCP proxy CLI that routes HTTPS traffic through optimized CF nodes.
 
-**Status:** v0.2 is the current implementation. A redesigned engine — split
-low-latency/high-speed pools, score-based selection, and separate
-scan/patrol/recruit jobs — is specified in [docs/design.md](docs/design.md),
-with vocabulary in [CONTEXT.md](CONTEXT.md) and decisions in
-[docs/adr/](docs/adr/).
+**Status:** v0.3 is implemented and in production use (the mirror-db relay).
+Vocabulary is fixed in [CONTEXT.md](CONTEXT.md); load-bearing decisions are the
+[ADRs](docs/adr/), which include the ones that were rejected and why.
 
 | Package | State |
 |---|---|
@@ -33,7 +31,7 @@ use before any of the network-facing packages exist.
 
 ```bash
 go run ./cmd/cf-check                 # bootstrap, print both pools
-go run ./cmd/cf-check -scan 8 -json   # also scan, machine-readable
+go run ./cmd/cf-check -scan 200 -json # also scan 200 candidates, machine-readable
 ```
 
 `cf-check` is the smallest end-to-end consumer: it runs the reachability gate,

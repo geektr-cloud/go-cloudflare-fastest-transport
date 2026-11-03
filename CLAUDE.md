@@ -41,12 +41,17 @@ undo the redesign.
 - `engine/` — wires the three together: `Initialize` (blocks), `Start` (runs
   scan/patrol/recruit), `LatencyTransport()` / `SpeedTransport()`. Every
   measurement is gate-checked twice: before probing and before recording.
-  Patrol intensity scales its coverage (capped at 4) and patrol holds a lock that
-  recruit waits on. Candidate snapshots persist the pools' TopN hourly and on
-  `Close()` (ADR-0008, ADR-0009).
+  Patrol intensity bounds a *scan*'s candidate count (ceiling, not quota — a scan
+  stops once the pool is stocked, ADR-0009) and patrol holds a lock that recruit
+  waits on. A transport with no member routes by DNS rather than failing the
+  request (ADR-0011). Candidate snapshots persist the pools' TopN hourly and on
+  `Close()` (ADR-0008).
 
 ## Key Design Decisions
 
+- Latency score is `1e6/ms`, not a countdown: a countdown saturates at 1s and a
+  domestic path routinely lives there (ADR-0010). Floors are therefore generous —
+  the pool ranks, and transports only select Top-N.
 - HTTP ping uses `https://cloudflare.com/cdn-cgi/trace` (works on all CF edge IPs)
 - Speed test uses `https://speed.cloudflare.com/__down?bytes=10000000` (works on a subset of IPs, failures handled gracefully)
 - Transport tests use `https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.min.js` (CF-fronted, broad anycast coverage)
