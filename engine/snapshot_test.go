@@ -338,7 +338,8 @@ func TestScanEarlyStopIgnoresResultsBelowTheFloor(t *testing.T) {
 
 	e, _ := New(Config{Latency: pool.Config{MinimumScore: 250}}, f, nil)
 	targets := sampleCandidates(200)
-	if got := e.probeLatency(context.Background(), targets, 1, e.Config().Latency.MinimumScore); len(got) != 200 {
+	got, probed := e.probeLatency(context.Background(), targets, 1, e.Config().Latency.MinimumScore)
+	if len(got) != 200 || probed != 200 {
 		t.Fatalf("stopped after %d of 200 results: a below-floor result counts as a success", len(got))
 	}
 }

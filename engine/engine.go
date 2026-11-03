@@ -291,7 +291,7 @@ func (e *Engine) Initialize(ctx context.Context) error {
 		}
 	}
 
-	results := e.probeLatency(ctx, e.initialCandidates(ctx), e.cfg.SeedCount, e.cfg.Latency.MinimumScore)
+	results, _ := e.probeLatency(ctx, e.initialCandidates(ctx), e.cfg.SeedCount, e.cfg.Latency.MinimumScore)
 
 	// Candidates come from a snapshot, then from DNS, then from sampling the
 	// published ranges — and every earlier step can be short. A hostname usually
@@ -300,8 +300,8 @@ func (e *Engine) Initialize(ctx context.Context) error {
 	// addresses *work*: without it the relay would start with two edges and wait
 	// an hour for the first scan.
 	if need := e.cfg.SeedCount - len(results); need > 0 && ctx.Err() == nil {
-		results = append(results, e.probeLatency(ctx, sampleCandidates(seedTopUp(need)), need,
-			e.cfg.Latency.MinimumScore)...)
+		extra, _ := e.probeLatency(ctx, sampleCandidates(seedTopUp(need)), need, e.cfg.Latency.MinimumScore)
+		results = append(results, extra...)
 	}
 
 	if len(results) == 0 {
@@ -341,15 +341,17 @@ func (e *Engine) Initialize(ctx context.Context) error {
 // Scan explores address pools for candidates and measures both dimensions:
 // latency for everything it samples, then speed for everything reachable.
 func (e *Engine) Scan(ctx context.Context, budget int) int {
-	targets := sampleCandidates(budget)
 	start := time.Now()
-	admitted, responded := e.scanCandidates(ctx, targets, e.cfg.Latency.Capacity)
+	r := e.scanCandidates(ctx, sampleCandidates(budget), e.cfg.Latency.Capacity)
 
-	e.logf("scan: %d/%d candidates responded, %d admitted in %s (latency=%d speed=%d)",
-		responded, len(targets), admitted, time.Since(start).Round(100*time.Millisecond),
+	// probed is the number that matters: the budget is a ceiling, and a healthy
+	// path stops far below it. Reporting budget instead would read as "5956
+	// probes were issued" when a few hundred were.
+	e.logf("scan: %d probed, %d responded, %d admitted in %s (latency=%d speed=%d)",
+		r.probed, r.responded, r.admitted, time.Since(start).Round(100*time.Millisecond),
 		e.latency.Len(), e.speed.Len())
 
-	return admitted
+	return r.admitted
 }
 
 // scanCandidates probes targets, admits what measures well and speed-probes the
@@ -358,12 +360,13 @@ func (e *Engine) Scan(ctx context.Context, budget int) int {
 // earlyStop is how many admissible latency results the sweep needs before it is
 // pointless to keep going: the pool is stocked, and further probes only reshuffle
 // a ranking against the cost of the link the relay is meant to be accelerating.
-func (e *Engine) scanCandidates(ctx context.Context, targets []target, earlyStop int) (admitted, responded int) {
-	results := e.probeLatency(ctx, targets, earlyStop, e.cfg.Latency.MinimumScore)
+func (e *Engine) scanCandidates(ctx context.Context, targets []target, earlyStop int) scanReport {
+	results, probed := e.probeLatency(ctx, targets, earlyStop, e.cfg.Latency.MinimumScore)
 
+	report := scanReport{probed: probed, responded: len(results)}
 	for _, r := range results {
 		if e.recordLatency(r) {
-			admitted++
+			report.admitted++
 		}
 	}
 
@@ -377,7 +380,14 @@ func (e *Engine) scanCandidates(ctx context.Context, targets []target, earlyStop
 		e.measureSpeed(ctx, r.poolID, r.ip)
 	}
 
-	return admitted, len(results)
+	return report
+}
+
+// scanReport is what one sweep did: how much it cost, what answered, what stuck.
+type scanReport struct {
+	probed    int // probes issued
+	responded int // probes that produced a measurement
+	admitted  int // measurements the pool took
 }
 
 // Recruit is a small scan on a short cadence: it keeps the pools from draining
@@ -391,8 +401,7 @@ func (e *Engine) Recruit(ctx context.Context) int {
 
 	// RecruitSamples counts address pools, not candidates: a recruit is meant to
 	// touch many ranges shallowly rather than dig into one.
-	admitted, _ := e.scanCandidates(ctx, sampleOnePerPool(e.cfg.RecruitSamples), 0)
-	return admitted
+	return e.scanCandidates(ctx, sampleOnePerPool(e.cfg.RecruitSamples), 0).admitted
 }
 
 // Patrol re-measures every member of both pools.
@@ -511,9 +520,9 @@ func (e *Engine) measureSpeed(ctx context.Context, id pool.PoolID, ip string) bo
 // earlyStop > 0 cancels the remaining probes once that many successes have been
 // collected; initialization uses it to avoid probing every pool when ten
 // answers would already open the transport.
-func (e *Engine) probeLatency(ctx context.Context, targets []target, earlyStop int, minScore float64) []measurement {
+func (e *Engine) probeLatency(ctx context.Context, targets []target, earlyStop int, minScore float64) ([]measurement, int) {
 	if len(targets) == 0 || !e.networkUp() {
-		return nil
+		return nil, 0
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -523,6 +532,7 @@ func (e *Engine) probeLatency(ctx context.Context, targets []target, earlyStop i
 		mu      sync.Mutex
 		results []measurement
 		done    atomic.Int32
+		probed  atomic.Int32
 	)
 
 	sem := make(chan struct{}, e.cfg.LatencyConcurrency)
@@ -539,6 +549,7 @@ func (e *Engine) probeLatency(ctx context.Context, targets []target, earlyStop i
 			defer wg.Done()
 			defer func() { <-sem }()
 
+			probed.Add(1)
 			d, ok := e.prober.Latency(ctx, t.ip, e.cfg.LatencyProbeTimeout)
 			if !ok {
 				return
@@ -563,7 +574,7 @@ func (e *Engine) probeLatency(ctx context.Context, targets []target, earlyStop i
 	}
 
 	wg.Wait()
-	return results
+	return results, int(probed.Load())
 }
 
 // --- scheduling ---

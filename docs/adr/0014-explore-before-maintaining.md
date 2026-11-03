@@ -37,6 +37,9 @@ prevent. Explore first, then maintain what exploration found.
   point.
 - `Start` blocks for the duration of that scan. It is already called in its own
   goroutine and honours cancellation, so `Close` still returns promptly.
-- The scan logs one line when it finishes (`scan: N/M candidates responded, K
-  admitted in Xs (latency=… speed=…)`). Without it "did the scan run" is
-  unanswerable from outside, and this ADR is precisely about when it runs.
+- The scan logs one line when it finishes (`scan: P probed, N responded, K
+  admitted in Xs (latency=… speed=…)`). `probed` is reported instead of the
+  budget, because the budget is a ceiling: a healthy path issues a few hundred
+  probes against a six-thousand budget, and printing the budget reads as if they
+  had all been spent. Without the line "did the scan run" is unanswerable from
+  outside, and this ADR is precisely about when it runs.
