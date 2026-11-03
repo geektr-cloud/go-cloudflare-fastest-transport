@@ -134,6 +134,12 @@ type Config struct {
 
 	// DialTimeout bounds a single TCP connect made by a transport.
 	DialTimeout time.Duration
+
+	// Logf, when set, receives lifecycle messages — one line per scan. Nil is
+	// silent, which is what tests and one-shot callers want. It is a hook
+	// rather than a logger dependency: this package is published on its own and
+	// should not impose one.
+	Logf func(format string, args ...any)
 }
 
 func (c *Config) applyDefaults() {
@@ -260,6 +266,13 @@ func (e *Engine) SpeedPool() *pool.Pool { return e.speed }
 // networkUp reports whether measurements may be taken right now.
 func (e *Engine) networkUp() bool { return e.gate == nil || e.gate.Open() }
 
+// logf reports a lifecycle event, if anyone is listening.
+func (e *Engine) logf(format string, args ...any) {
+	if e.cfg.Logf != nil {
+		e.cfg.Logf(format, args...)
+	}
+}
+
 // --- initialization ---
 
 // Initialize boots the transport and blocks until it is usable.
@@ -328,7 +341,15 @@ func (e *Engine) Initialize(ctx context.Context) error {
 // Scan explores address pools for candidates and measures both dimensions:
 // latency for everything it samples, then speed for everything reachable.
 func (e *Engine) Scan(ctx context.Context, budget int) int {
-	return e.scanCandidates(ctx, sampleCandidates(budget), e.cfg.Latency.Capacity)
+	targets := sampleCandidates(budget)
+	start := time.Now()
+	admitted, responded := e.scanCandidates(ctx, targets, e.cfg.Latency.Capacity)
+
+	e.logf("scan: %d/%d candidates responded, %d admitted in %s (latency=%d speed=%d)",
+		responded, len(targets), admitted, time.Since(start).Round(100*time.Millisecond),
+		e.latency.Len(), e.speed.Len())
+
+	return admitted
 }
 
 // scanCandidates probes targets, admits what measures well and speed-probes the
@@ -337,10 +358,9 @@ func (e *Engine) Scan(ctx context.Context, budget int) int {
 // earlyStop is how many admissible latency results the sweep needs before it is
 // pointless to keep going: the pool is stocked, and further probes only reshuffle
 // a ranking against the cost of the link the relay is meant to be accelerating.
-func (e *Engine) scanCandidates(ctx context.Context, targets []target, earlyStop int) int {
+func (e *Engine) scanCandidates(ctx context.Context, targets []target, earlyStop int) (admitted, responded int) {
 	results := e.probeLatency(ctx, targets, earlyStop, e.cfg.Latency.MinimumScore)
 
-	admitted := 0
 	for _, r := range results {
 		if e.recordLatency(r) {
 			admitted++
@@ -357,7 +377,7 @@ func (e *Engine) scanCandidates(ctx context.Context, targets []target, earlyStop
 		e.measureSpeed(ctx, r.poolID, r.ip)
 	}
 
-	return admitted
+	return admitted, len(results)
 }
 
 // Recruit is a small scan on a short cadence: it keeps the pools from draining
@@ -371,7 +391,8 @@ func (e *Engine) Recruit(ctx context.Context) int {
 
 	// RecruitSamples counts address pools, not candidates: a recruit is meant to
 	// touch many ranges shallowly rather than dig into one.
-	return e.scanCandidates(ctx, sampleOnePerPool(e.cfg.RecruitSamples), 0)
+	admitted, _ := e.scanCandidates(ctx, sampleOnePerPool(e.cfg.RecruitSamples), 0)
+	return admitted
 }
 
 // Patrol re-measures every member of both pools.
@@ -547,10 +568,22 @@ func (e *Engine) probeLatency(ctx context.Context, targets []target, earlyStop i
 
 // --- scheduling ---
 
-// Start runs the maintenance loops until ctx ends. It does not initialize:
-// callers decide whether startup blocks on Initialize, and Start is safe to
-// call even if they did not.
+// Start scans once and then runs the maintenance loops until ctx ends.
+//
+// The order is the design: explore first, maintain second (ADR-0014). Start
+// does not initialize — the caller decides whether startup blocks on that — and
+// it is safe to call even if the pools are still empty.
 func (e *Engine) Start(ctx context.Context) {
+	// The first full scan runs now, and the periodic jobs start after it.
+	//
+	// Initialize only seeds the pools with a handful of addresses, so deferring
+	// exploration by a whole scan interval would leave the relay running on a
+	// bootstrap-sized pool — for the hour it is least likely to survive
+	// uninterrupted. The patrols are held back for the mirror-image reason: with
+	// ten bootstrap members, a five-minute re-measure pass has almost nothing to
+	// maintain and competes with the scan for the same links.
+	e.Scan(ctx, e.scanBudget())
+
 	var wg sync.WaitGroup
 
 	loops := []struct {

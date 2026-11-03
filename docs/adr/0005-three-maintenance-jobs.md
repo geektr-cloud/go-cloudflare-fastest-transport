@@ -21,6 +21,9 @@ reasons to run:
 - A scan never replaces the pool. It *offers* results, and the pool applies its
   own minimum score and capacity. There is no atomic swap, so a bad scan degrades
   the pool gradually instead of replacing it wholesale.
+- The jobs have an order at startup: one scan first, then the periodic loops
+  ([ADR-0014](0014-explore-before-maintaining.md)). Exploring before maintaining
+  is what turns a bootstrap-sized pool into a measured one.
 - Patrol re-measures every member, not a sample of them. With a small pool the
   cost is bounded, and a sampled patrol would leave stale scores in place while a
   stale entry competes for selection against fresh ones.

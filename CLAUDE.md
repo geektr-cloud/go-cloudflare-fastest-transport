@@ -38,8 +38,9 @@ undo the redesign.
 - `probe/` — measures one IP: latency (time to first byte) or speed (sustained
   bytes/sec). Forces the dial target while keeping the URL's host for SNI and
   the Host header.
-- `engine/` — wires the three together: `Initialize` (blocks), `Start` (runs
-  scan/patrol/recruit), `LatencyTransport()` / `SpeedTransport()`. Every
+- `engine/` — wires the three together: `Initialize` (blocks), `Start` (one
+  scan, then scan/patrol/recruit on timers — explore before maintaining,
+  ADR-0014), `LatencyTransport()` / `SpeedTransport()`. Every
   measurement is gate-checked twice: before probing and before recording.
   Patrol intensity bounds a *scan*'s candidate count (ceiling, not quota — a scan
   stops once the pool is stocked, ADR-0009) and patrol holds a lock that recruit

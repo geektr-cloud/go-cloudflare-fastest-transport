@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
@@ -450,6 +451,101 @@ func TestStartRunsUntilCancelled(t *testing.T) {
 
 	if f.latencyCall.Load() < 2 {
 		t.Fatalf("recruit loop did not run: %d probes", f.latencyCall.Load())
+	}
+}
+
+// Start explores before it maintains: with a bootstrap-sized pool, the first
+// full scan has to happen now, not one scan interval from now.
+func TestStartScansBeforeStartingTheLoops(t *testing.T) {
+	f := newFake()
+	f.setAll(20*time.Millisecond, 1<<20)
+
+	var (
+		mu   sync.Mutex
+		logs []string
+	)
+	e, _ := New(Config{
+		SeedCount:       1,
+		PatrolIntensity: 1,
+		Latency:         pool.Config{Capacity: 8},
+		// Every periodic job is parked an hour out, so anything that runs
+		// immediately is Start's own scan.
+		ScanInterval:          time.Hour,
+		PatrolLatencyInterval: time.Hour,
+		PatrolSpeedInterval:   time.Hour,
+		RecruitInterval:       time.Hour,
+		SnapshotInterval:      time.Hour,
+		Logf: func(format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		},
+	}, f, nil)
+	if err := e.Initialize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	seeded := f.latencyCall.Load()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { e.Start(ctx); close(done) }()
+
+	// Wait for the scan to finish, then stop.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		n := len(logs)
+		mu.Unlock()
+		if n > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(logs) == 0 {
+		t.Fatal("the first scan never ran")
+	}
+	if !strings.HasPrefix(logs[0], "scan:") {
+		t.Fatalf("first thing Start did was not a scan: %q", logs[0])
+	}
+
+	// The scan admitted into an empty pool, so it must have probed more than the
+	// seed did; and it must have stopped at capacity rather than at the 6k budget.
+	probed := f.latencyCall.Load() - seeded
+	if probed < 2 {
+		t.Fatalf("only %d probes after Initialize: the initial scan did not explore", probed)
+	}
+	if probed > int32(e.Config().Latency.Capacity+e.Config().LatencyConcurrency) {
+		t.Fatalf("%d probes for a pool of %d: the budget is being spent in full",
+			probed, e.Config().Latency.Capacity)
+	}
+}
+
+// Start's first scan reports what it did, because otherwise "did the scan run"
+// is unanswerable from the outside.
+func TestScanLogsWhatItDid(t *testing.T) {
+	f := newFake()
+	f.setAll(20*time.Millisecond, 1<<20)
+
+	var got string
+	e, _ := New(Config{
+		SeedCount: 1,
+		Logf:      func(format string, args ...any) { got = fmt.Sprintf(format, args...) },
+	}, f, nil)
+	if err := e.Initialize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	e.Scan(context.Background(), 20)
+	if !strings.Contains(got, "admitted") || !strings.Contains(got, "responded") {
+		t.Fatalf("scan log line is not informative: %q", got)
+	}
+	if !strings.Contains(got, "latency=") {
+		t.Fatalf("scan log line omits pool sizes: %q", got)
 	}
 }
 
