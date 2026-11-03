@@ -20,6 +20,12 @@ with vocabulary in [CONTEXT.md](CONTEXT.md) and decisions in
 | `engine/` | implemented — initialization, scan / patrol / recruit, transports |
 | `cmd/cf-check` | implemented — end-to-end sanity check against the real network |
 
+Candidate addresses survive a restart: the top of both pools is written to a CSV
+snapshot hourly and on shutdown, and a restart measures those instead of
+exploring the published ranges. With no snapshot, the bootstrap host is resolved
+and what DNS says is used as the candidate list
+([ADR-0008](docs/adr/0008-candidate-snapshot.md)).
+
 `pool/` is pure data: no I/O, no goroutines started, no clocks. It is safe to
 use before any of the network-facing packages exist.
 

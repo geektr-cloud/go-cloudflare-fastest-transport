@@ -41,6 +41,9 @@ undo the redesign.
 - `engine/` — wires the three together: `Initialize` (blocks), `Start` (runs
   scan/patrol/recruit), `LatencyTransport()` / `SpeedTransport()`. Every
   measurement is gate-checked twice: before probing and before recording.
+  Patrol intensity scales its coverage (capped at 4) and patrol holds a lock that
+  recruit waits on. Candidate snapshots persist the pools' TopN hourly and on
+  `Close()` (ADR-0008, ADR-0009).
 
 ## Key Design Decisions
 

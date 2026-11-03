@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,14 @@ import (
 	"github.com/geektr-cloud/go-cloudflare-fastest-transport/netgate"
 	"github.com/geektr-cloud/go-cloudflare-fastest-transport/pool"
 )
+
+// MaxPatrolIntensity caps how many times a patrol re-measures each pool member.
+//
+// Cost is linear in the intensity while the reduction in measurement noise is
+// not: four samples already average out most of the jitter a network path
+// shows, and beyond that a patrol spends real bandwidth to refine a number that
+// only needs to be roughly right.
+const MaxPatrolIntensity = 4.0
 
 // Errors returned by Engine.
 var (
@@ -82,6 +91,23 @@ type Config struct {
 	RecruitSamples  int
 	RecruitInterval time.Duration
 
+	// PatrolIntensity scales how much a patrol measures. 1 re-measures every
+	// pool member once; 0.5 measures half of them; above 1 each member is
+	// measured repeatedly and the results averaged, which reduces noise at a
+	// linear cost. Clamped to MaxPatrolIntensity.
+	PatrolIntensity float64
+
+	// SnapshotPath is where to persist the candidate snapshot. Empty disables
+	// persistence.
+	SnapshotPath string
+
+	// SnapshotInterval is how often the snapshot is refreshed.
+	SnapshotInterval time.Duration
+
+	// BootstrapHost is resolved when there is no snapshot, to get a first
+	// candidate list. Usually the upstream hostname.
+	BootstrapHost string
+
 	// DialTimeout bounds a single TCP connect made by a transport.
 	DialTimeout time.Duration
 }
@@ -135,6 +161,15 @@ func (c *Config) applyDefaults() {
 	if c.DialTimeout <= 0 {
 		c.DialTimeout = 5 * time.Second
 	}
+	if c.PatrolIntensity <= 0 {
+		c.PatrolIntensity = 1
+	}
+	if c.PatrolIntensity > MaxPatrolIntensity {
+		c.PatrolIntensity = MaxPatrolIntensity
+	}
+	if c.SnapshotInterval <= 0 {
+		c.SnapshotInterval = time.Hour
+	}
 }
 
 // Engine owns the two transport pools and the goroutines that maintain them.
@@ -148,6 +183,11 @@ type Engine struct {
 
 	mu         sync.Mutex
 	transports map[string]*transportEntry
+
+	// patrolMu serialises patrol against recruit. A patrol is a bulk pass over
+	// every member; letting a recruit probe concurrently would have both
+	// competing for the link and each measuring the other's traffic.
+	patrolMu sync.Mutex
 }
 
 // New returns an Engine. A nil gate means "assume the network is up", which is
@@ -198,8 +238,15 @@ func (e *Engine) Initialize(ctx context.Context) error {
 		}
 	}
 
-	targets := sampleOnePerPool(0) // 0 → every address pool
-	results := e.probeLatency(ctx, targets, e.cfg.SeedCount)
+	results := e.probeLatency(ctx, e.initialCandidates(ctx), e.cfg.SeedCount)
+
+	// Candidates come from a snapshot, then from DNS, then from sampling the
+	// published ranges. Every earlier step can yield a dead list — a stale
+	// snapshot, a hostname that resolves to edges this host cannot reach — so
+	// fall back rather than fail while an unexplored range might still work.
+	if len(results) == 0 {
+		results = e.probeLatency(ctx, sampleOnePerPool(0), e.cfg.SeedCount)
+	}
 
 	if len(results) == 0 {
 		if ctx.Err() != nil {
@@ -258,6 +305,11 @@ func (e *Engine) Scan(ctx context.Context, samples int) int {
 // between full scans. A rejected IP may be recruited again the moment it
 // measures well — recruits judge only the score they just took.
 func (e *Engine) Recruit(ctx context.Context) int {
+	// Waits for a patrol in progress: the two are bulk measurements of the same
+	// links, and running them together makes both numbers wrong.
+	e.patrolMu.Lock()
+	defer e.patrolMu.Unlock()
+
 	return e.Scan(ctx, e.cfg.RecruitSamples)
 }
 
@@ -266,6 +318,9 @@ func (e *Engine) Recruit(ctx context.Context) int {
 // Exhaustive rather than sampled: with a bounded pool the cost is small, and a
 // sampled patrol would leave stale scores competing against fresh ones.
 func (e *Engine) Patrol(ctx context.Context) {
+	e.patrolMu.Lock()
+	defer e.patrolMu.Unlock()
+
 	e.patrolLatency(ctx)
 	e.patrolSpeed(ctx)
 	e.pruneTransports()
@@ -273,26 +328,124 @@ func (e *Engine) Patrol(ctx context.Context) {
 
 func (e *Engine) patrolLatency(ctx context.Context) {
 	snapshot := e.latency.All()
-	for _, entry := range snapshot {
+	plan := e.patrolPlan(len(snapshot))
+
+	acc := newAccumulator()
+	for _, idx := range plan {
 		if ctx.Err() != nil || !e.networkUp() {
-			return
+			break
 		}
+		entry := snapshot[idx]
 		d, ok := e.prober.Latency(ctx, entry.IP, e.cfg.LatencyProbeTimeout)
 		if !ok {
 			continue
 		}
-		e.recordLatency(measurement{poolID: entry.PoolID, ip: entry.IP, score: latencyScore(d)})
+		acc.add(entry, latencyScore(d))
+	}
+
+	for _, m := range acc.measurements() {
+		e.recordLatency(m)
 	}
 }
 
 func (e *Engine) patrolSpeed(ctx context.Context) {
 	snapshot := e.speed.All()
-	for _, entry := range snapshot {
+	plan := e.patrolPlan(len(snapshot))
+
+	acc := newAccumulator()
+	for _, idx := range plan {
 		if ctx.Err() != nil || !e.networkUp() {
-			return
+			break
 		}
-		e.measureSpeed(ctx, entry.PoolID, entry.IP)
+		entry := snapshot[idx]
+		speed, ok := e.prober.Speed(ctx, entry.IP, e.cfg.SpeedProbeDuration)
+		if !ok || !e.networkUp() {
+			continue
+		}
+		acc.add(entry, speed)
 	}
+
+	for _, m := range acc.measurements() {
+		e.speed.Push(pool.ScoredIP{PoolID: m.poolID, IP: m.ip, Score: m.score})
+	}
+}
+
+// patrolPlan returns which pool members to probe, as indices into snapshot,
+// with repetition when intensity exceeds 1.
+func (e *Engine) patrolPlan(n int) []int {
+	if n == 0 {
+		return nil
+	}
+
+	intensity := e.cfg.PatrolIntensity
+	if intensity <= 0 {
+		intensity = 1
+	}
+	if intensity > MaxPatrolIntensity {
+		intensity = MaxPatrolIntensity
+	}
+
+	count := int(math.Round(float64(n) * intensity))
+	if count < 1 {
+		count = 1
+	}
+
+	all := make([]int, n)
+	for i := range all {
+		all[i] = i
+	}
+
+	if intensity < 1 {
+		// Partial patrol: a random subset, so every member gets its turn
+		// eventually instead of the same low index always being re-measured.
+		rand.Shuffle(n, func(i, j int) { all[i], all[j] = all[j], all[i] })
+		return all[:count]
+	}
+
+	// Full or repeated patrol: cycle through members, averaging repeats.
+	plan := make([]int, 0, count)
+	for len(plan) < count {
+		cycle := make([]int, n)
+		copy(cycle, all)
+		rand.Shuffle(n, func(i, j int) { cycle[i], cycle[j] = cycle[j], cycle[i] })
+		plan = append(plan, cycle...)
+	}
+	return plan[:count]
+}
+
+// accumulator averages repeated measurements of the same member.
+type accumulator struct {
+	order []pool.ScoredIP
+	sum   map[pool.ScoredIP]float64
+	n     map[pool.ScoredIP]int
+}
+
+func newAccumulator() *accumulator {
+	return &accumulator{
+		sum: make(map[pool.ScoredIP]float64),
+		n:   make(map[pool.ScoredIP]int),
+	}
+}
+
+func (a *accumulator) add(entry pool.ScoredIP, score float64) {
+	key := pool.ScoredIP{PoolID: entry.PoolID, IP: entry.IP}
+	if a.n[key] == 0 {
+		a.order = append(a.order, key)
+	}
+	a.sum[key] += score
+	a.n[key]++
+}
+
+func (a *accumulator) measurements() []measurement {
+	out := make([]measurement, 0, len(a.order))
+	for _, key := range a.order {
+		out = append(out, measurement{
+			poolID: key.PoolID,
+			ip:     key.IP,
+			score:  a.sum[key] / float64(a.n[key]),
+		})
+	}
+	return out
 }
 
 // --- measurement plumbing ---
@@ -412,6 +565,7 @@ func (e *Engine) Start(ctx context.Context) {
 		{e.cfg.ScanInterval, func(ctx context.Context) { e.Scan(ctx, e.cfg.ScanSamples) }},
 		{e.cfg.PatrolLatencyInterval, e.patrolLatency},
 		{e.cfg.PatrolSpeedInterval, e.patrolSpeed},
+		{e.cfg.SnapshotInterval, func(context.Context) { e.saveSnapshot() }},
 	}
 
 	for _, l := range loops {
@@ -442,8 +596,13 @@ func runEvery(ctx context.Context, interval time.Duration, run func(context.Cont
 	}
 }
 
-// Close releases pooled connections.
+// Close persists the candidate snapshot and releases pooled connections.
 func (e *Engine) Close() {
+	// Written here as well as on the interval: a restart is the moment the
+	// snapshot matters, and an hour-old file loses whatever the last patrol
+	// learned.
+	e.saveSnapshot()
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 

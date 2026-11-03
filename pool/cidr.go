@@ -111,3 +111,33 @@ func isNetworkOrBroadcast(ip net.IP, ipnet *net.IPNet) bool {
 func toUint32(ip net.IP) uint32 {
 	return uint32(ip[0])<<24 | uint32(ip[1])<<16 | uint32(ip[2])<<8 | uint32(ip[3])
 }
+
+// PoolIDFromIP returns the PoolID for an IP that is not necessarily inside a
+// published range.
+//
+// The integer form of the address is used, which is exactly what
+// PoolIDFromCIDR returns for a /32. That keeps PoolID unique per IP, so an
+// address that arrived from DNS (rather than from a range sample) still gets a
+// stable identity and its own MaxPerPool budget instead of all sharing one.
+func PoolIDFromIP(ip net.IP) PoolID {
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return 0
+	}
+	return PoolID(uint32(ip4[0])<<24 | uint32(ip4[1])<<16 | uint32(ip4[2])<<8 | uint32(ip4[3]))
+}
+
+// PoolIDForIP maps a textual IP onto the address pool that contains it, falling
+// back to the IP's own value when no published range covers it.
+func PoolIDForIP(ip string) PoolID {
+	parsed := net.ParseIP(ip).To4()
+	if parsed == nil {
+		return 0
+	}
+	for _, ap := range AddressPools() {
+		if ap.CIDR.Contains(parsed) {
+			return ap.ID
+		}
+	}
+	return PoolIDFromIP(parsed)
+}

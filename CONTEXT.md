@@ -55,9 +55,16 @@ pool. A scan is how IPs enter the system.
 _Avoid_: crawl, sweep, discover
 
 **Patrol**:
-Re-probing every member of a transport pool to refresh its score. Patrol is
-bulk and complete; nothing leaves a score stale indefinitely.
+Re-probing members of a transport pool to refresh their scores. Patrol is bulk
+and is serialised against recruit; how many members it covers is set by its
+intensity.
 _Avoid_: refresh, recheck, monitor
+
+**Patrol intensity**:
+How much a patrol measures, as a multiple of one probe per member. Below 1 it
+covers a random subset (sampled at random, so members take turns); above 1 it
+averages repeated samples of each member. Capped at 4.
+_Avoid_: effort, level, rate
 
 **Recruit**:
 A small, frequent scan aimed at replenishing the pools rather than exploring
@@ -66,10 +73,21 @@ previous patrol may be recruited again if it now scores well enough.
 _Avoid_: refill, top-up
 
 **Initialization**:
-The one-time bootstrap before the transport is returned: sample every CF address
-pool, keep enough latency results to seed the low-latency pool, then copy the
-best of those into the high-speed pool to seed speed measurement.
+The one-time bootstrap before the transport is returned: measure a candidate
+list, keep enough latency results to seed the low-latency pool, then speed-probe
+the best of those into the high-speed pool.
 _Avoid_: warmup, preload, bootstrap
+
+**Candidate snapshot**:
+The persisted list of IPs a previous run was serving through, used as the
+initial candidate list for the next run. It carries scores for the benefit of a
+human reading it; they are never trusted, and every candidate is measured again.
+_See_: docs/adr/0008-candidate-snapshot.md
+
+**Bootstrap host**:
+The hostname resolved to produce a candidate list when there is no usable
+snapshot. Usually the upstream name clients themselves use.
+_Avoid_: seed host, fallback host
 
 ### Selection
 
