@@ -1,0 +1,113 @@
+package pool
+
+import (
+	"math/rand/v2"
+	"net"
+)
+
+// Cloudflare's published IPv4 ranges.
+var cfCIDRs = []string{
+	"173.245.48.0/20",
+	"103.21.244.0/22",
+	"103.22.200.0/22",
+	"103.31.4.0/22",
+	"141.101.64.0/18",
+	"108.162.192.0/18",
+	"190.93.240.0/20",
+	"188.114.96.0/20",
+	"197.234.240.0/22",
+	"198.41.128.0/17",
+	"162.158.0.0/15",
+	"104.16.0.0/12",
+	"172.64.0.0/13",
+	"131.0.72.0/22",
+	"104.24.0.0/14",
+	"104.28.0.0/16",
+}
+
+// AddressPool is one Cloudflare CIDR range, identified by its network address.
+type AddressPool struct {
+	ID   PoolID
+	CIDR *net.IPNet
+}
+
+// AddressPools returns the CF address pools, in a stable order.
+func AddressPools() []AddressPool {
+	out := make([]AddressPool, 0, len(cfCIDRs))
+	for _, cidr := range cfCIDRs {
+		_, ipnet, err := net.ParseCIDR(cidr)
+		if err != nil {
+			continue
+		}
+		out = append(out, AddressPool{ID: PoolIDFromCIDR(ipnet), CIDR: ipnet})
+	}
+	return out
+}
+
+// PoolIDFromCIDR returns the identifier for an address pool: the integer form
+// of the network address.
+func PoolIDFromCIDR(ipnet *net.IPNet) PoolID {
+	ip := ipnet.IP.To4()
+	if ip == nil {
+		return 0
+	}
+	return PoolID(uint32(ip[0])<<24 | uint32(ip[1])<<16 | uint32(ip[2])<<8 | uint32(ip[3]))
+}
+
+// SampleFromCIDR draws one usable IP at random from ipnet.
+//
+// Network and broadcast addresses are excluded: on Cloudflare's anycast ranges
+// they are not answerable endpoints, and probing them only manufactures
+// failures. A block with no usable host address (/31, /32) reports false.
+func SampleFromCIDR(ipnet *net.IPNet) (string, bool) {
+	base := ipnet.IP.To4()
+	if base == nil {
+		return "", false
+	}
+
+	ones, bits := ipnet.Mask.Size()
+	hostBits := bits - ones
+	if hostBits <= 1 {
+		return "", false
+	}
+
+	// host = 1 .. 2^hostBits-2 (network and broadcast excluded)
+	n := uint64(1)<<hostBits - 2
+	host := uint64(1) + rand.Uint64N(n)
+
+	// Network address as a uint32, then add the host offset.
+	net32 := uint32(base[0])<<24 | uint32(base[1])<<16 | uint32(base[2])<<8 | uint32(base[3])
+	n32 := net32 + uint32(host)
+
+	return net.IPv4(
+		byte(n32>>24), byte(n32>>16), byte(n32>>8), byte(n32),
+	).String(), true
+}
+
+// isNetworkOrBroadcast reports whether ip is the all-zeros or all-ones host
+// within ipnet.
+func isNetworkOrBroadcast(ip net.IP, ipnet *net.IPNet) bool {
+	ip4 := ip.To4()
+	base := ipnet.IP.To4()
+	if ip4 == nil || base == nil || !ipnet.Contains(ip) {
+		return true
+	}
+
+	ones, bits := ipnet.Mask.Size()
+	if bits != 32 {
+		return true
+	}
+	hostBits := bits - ones
+	if hostBits >= 32 {
+		return false
+	}
+
+	// Compare the host portion against 0 (network) and its complement (broadcast).
+	hostMask := uint32(1)<<hostBits - 1
+	ipHost := toUint32(ip4) & hostMask
+	return ipHost == 0 || ipHost == hostMask
+}
+
+func toUint32(ip net.IP) uint32 {
+	return uint32(ip[0])<<24 | uint32(ip[1])<<16 | uint32(ip[2])<<8 | uint32(ip[3])
+}
