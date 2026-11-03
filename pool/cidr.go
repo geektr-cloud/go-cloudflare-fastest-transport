@@ -5,34 +5,91 @@ import (
 	"net"
 )
 
-// Cloudflare's published IPv4 ranges.
+// cfCIDRs is the set of Cloudflare blocks that actually serve a customer zone,
+// not the set Cloudflare publishes.
 //
-// These must not overlap. An earlier draft collapsed 104.16.0.0/13 +
-// 104.24.0.0/14 into a single /12 and added a /16 inside the /14, which made one
-// address belong to several pools at once: sampled from one, attributed to
-// another. PoolIDForIP prefers the longest prefix as a guard, but the list
-// itself should not need the guard.
+// Measured with cmd/cf-ranges from an independent vantage point: every /24 of
+// the published ips-v4 was sampled once, first with a TCP handshake on :443 and
+// then with a GET of the mirror's own URL, and only blocks answering 200 were
+// kept; the survivors are condensed into the shortest list covering them.
+// The result is 2334 /24 blocks out of 5956 published, in 65 CIDRs.
+//
+// The published list is not usable as-is. Several large blocks answer 403 or
+// nothing at all for a customer zone — 198.41.128.0/17 and 108.162.192.0/18
+// answer 403 from three independent vantage points, 162.158.0.0/16 and
+// 172.68.0.0/14 do not answer at all. An address that refuses the zone is worse
+// than one that is merely slow: it is measured as "alive" and then rejects real
+// requests (ADR-0016, ADR-0017).
+//
+// This is a measurement, not a fact: re-run cmd/cf-ranges when Cloudflare
+// changes its list, when a new vantage point is added, or when blocks start or
+// stop answering. "Dead from here" is not "dead".
 var cfCIDRs = []string{
-	"173.245.48.0/20",
-	"103.21.244.0/22",
-	"103.22.200.0/22",
-	"103.31.4.0/22",
-	"141.101.64.0/18",
-	"108.162.192.0/18",
-	"190.93.240.0/20",
-	"188.114.96.0/20",
-	"197.234.240.0/22",
-	"198.41.128.0/17",
-	"162.158.0.0/15",
-	"104.16.0.0/13",
-	"104.24.0.0/14",
-	// Published as 172.64.0.0/13, but the upper half (172.68.0.0/14) serves
-	// nothing for customer zones: 85 probes across two vantage points, zero
-	// responses, while 172.64.0.0/14 answers at 20-36%. The pre-rewrite manager
-	// enumerated 172.64.0.0/17 … 172.67.0.0/16 instead of the /13 and was right
-	// to — this is the same coverage, expressed as one block.
-	"172.64.0.0/14",
-	"131.0.72.0/22",
+	"103.31.4.0/24",
+	"104.16.0.0/14",
+	"104.20.0.0/18",
+	"104.21.0.0/17",
+	"104.21.192.0/19",
+	"104.21.224.0/20",
+	"104.24.0.0/18",
+	"104.24.64.0/19",
+	"104.24.128.0/17",
+	"104.25.0.0/16",
+	"104.26.0.0/20",
+	"104.27.0.0/17",
+	"104.27.192.0/20",
+	"141.101.113.0/24",
+	"141.101.114.0/23",
+	"141.101.120.0/22",
+	"162.159.81.0/24",
+	"162.159.82.0/24",
+	"162.159.84.0/24",
+	"162.159.90.0/23",
+	"162.159.92.0/22",
+	"162.159.128.0/21",
+	"162.159.136.0/22",
+	"162.159.140.0/23",
+	"162.159.143.0/24",
+	"162.159.144.0/20",
+	"162.159.160.0/24",
+	"162.159.192.0/22",
+	"162.159.196.0/24",
+	"162.159.199.0/24",
+	"162.159.207.0/24",
+	"162.159.224.0/24",
+	"162.159.228.0/22",
+	"162.159.232.0/22",
+	"162.159.236.0/23",
+	"162.159.240.0/20",
+	"172.64.66.0/23",
+	"172.64.68.0/23",
+	"172.64.72.0/24",
+	"172.64.74.0/23",
+	"172.64.76.0/22",
+	"172.64.80.0/20",
+	"172.64.100.0/24",
+	"172.64.144.0/20",
+	"172.64.176.0/24",
+	"172.64.184.0/22",
+	"172.64.188.0/23",
+	"172.64.190.0/24",
+	"172.64.229.0/24",
+	"172.64.230.0/23",
+	"172.64.232.0/22",
+	"172.66.0.0/23",
+	"172.66.3.0/24",
+	"172.66.40.0/21",
+	"172.66.128.0/19",
+	"172.66.160.0/20",
+	"172.66.176.0/23",
+	"172.66.192.0/20",
+	"172.66.208.0/21",
+	"172.66.216.0/23",
+	"172.67.64.0/18",
+	"172.67.128.0/17",
+	"173.245.49.0/24",
+	"188.114.96.0/22",
+	"190.93.244.0/22",
 }
 
 // AddressPool is one Cloudflare CIDR range, identified by its network address.

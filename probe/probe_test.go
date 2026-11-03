@@ -102,18 +102,34 @@ func TestLatencyHonoursTimeout(t *testing.T) {
 	}
 }
 
-func TestLatencyTreatsErrorStatusAsReachable(t *testing.T) {
+// An edge that answers 403 is refusing the zone, not being slow. Counting it as
+// a measurement gives it a good score and then rejects real requests.
+func TestLatencyRejectsRefusedStatus(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusNotFound, http.StatusTooManyRequests} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "no", int(status))
+		}))
+		p, ip := newProber(t, srv, "/trace", "/down")
+
+		if _, ok := p.Latency(context.Background(), ip, 2*time.Second); ok {
+			t.Errorf("%d counted as a measurement; the edge refused the zone", status)
+		}
+		srv.Close()
+	}
+}
+
+// A 5xx is the zone's origin failing, not the edge refusing us — disqualifying
+// every edge during an origin outage would empty the pools exactly when they
+// are needed.
+func TestLatencyAcceptsServerErrorStatus(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "nope", http.StatusNotFound)
+		http.Error(w, "boom", http.StatusInternalServerError)
 	}))
 	defer srv.Close()
 
 	p, ip := newProber(t, srv, "/trace", "/down")
-
-	// We are timing a path, not asking whether a URL exists. A 404 arrived
-	// quickly, which is exactly the information a latency probe wants.
 	if _, ok := p.Latency(context.Background(), ip, 2*time.Second); !ok {
-		t.Fatal("a 404 must still yield a latency measurement")
+		t.Fatal("a 500 must still yield a latency measurement")
 	}
 }
 

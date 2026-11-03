@@ -27,14 +27,15 @@ The pre-rewrite manager had already worked this out. Its list enumerated
 instead of the published `/13` — deliberately, and correctly. It only went wrong
 at `172.64.228.0/24`, which its enumeration skipped and which answers fine.
 
-## Decision
+## Decision (first pass)
 
-The list carries `172.64.0.0/14`, not the published `172.64.0.0/13`: same
+The first pass kept the published list minus one block. The list carries
+`172.64.0.0/14`, not the published `172.64.0.0/13`: same
 coverage as the old enumeration, expressed as one block, plus the `/24` the old
 enumeration missed. `104.28.0.0/14` stays out — it was only ever in the list
 because `104.16.0.0/12` contains it.
 
-The candidate count drops from 5956 to 4932, so `patrol_intensity = 1` now means
+The candidate count drops from 5956 to 2334, so `patrol_intensity = 1` now means
 "one candidate per `/24` of usable space". The old manager's 5955 included the
 same dead fifth, so this is closer to what its "~6000 candidates" was worth in
 practice.
@@ -52,3 +53,14 @@ up the chance of a good edge there.
   this was established: sample N addresses per block, count responses.
 - This needs re-measuring when Cloudflare changes its list or when a new vantage
   point is added — "dead from here" is not "dead".
+
+## Superseded by a full measurement
+
+Block-by-block patching did not scale: it fixed what a one-off probe happened to
+find. `cmd/cf-ranges` now measures the whole published list (every `/24`, TCP
+then HTTP 200) and emits the condensed list directly, which is what `pool/`
+carries: 2334 of 5956 `/24` blocks, 65 CIDRs. The hand-patched `/14` is inside
+that result, arrived at the same way.
+
+The lesson recorded here still holds and is now automated: the published list is
+a claim, the measurement is the list.

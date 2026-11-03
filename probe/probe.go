@@ -44,6 +44,23 @@ const (
 // caller keeps it.
 const maxLatencyBody = 64 << 10
 
+// rejectsZone reports status codes that mean "this edge will not serve this
+// zone" rather than "this edge is slow".
+//
+// Cloudflare has blocks that answer 403 for a customer zone: 198.41.128.0/17
+// and 108.162.192.0/18 do it from three independent vantage points, while the
+// same request to a working block answers 200. Counting that as a measurement
+// is worse than counting it as a failure — the address gets a good score and
+// then rejects real requests, which is exactly how a relay ends up answering
+// 403 to its own clients (ADR-0017).
+//
+// Only 4xx is rejected. A 5xx says the zone's origin failed, not that the edge
+// refused it, and disqualifying every edge during an origin outage would empty
+// the pools at the moment they are needed.
+func rejectsZone(status int) bool {
+	return status >= 400 && status < 500
+}
+
 // Config points at what to measure.
 type Config struct {
 	// LatencyURL is fetched to time the round trip to first byte.
@@ -110,6 +127,10 @@ func (p *Prober) Latency(ctx context.Context, ip string, timeout time.Duration) 
 	}
 	defer resp.Body.Close()
 
+	if rejectsZone(resp.StatusCode) {
+		return 0, false
+	}
+
 	// Time to headers is the conservative definition: it is always available,
 	// and it is what a client waits for before it can start reading.
 	elapsed := time.Since(start)
@@ -142,6 +163,10 @@ func (p *Prober) Speed(ctx context.Context, ip string, dur time.Duration) (float
 		return 0, false
 	}
 	defer resp.Body.Close()
+
+	if rejectsZone(resp.StatusCode) {
+		return 0, false
+	}
 
 	buf := make([]byte, 32<<10)
 	var read int64
