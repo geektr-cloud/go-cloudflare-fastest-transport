@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"fmt"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -45,7 +44,12 @@ var _ http.RoundTripper = (*Transport)(nil)
 func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	entry, ok := t.selectIP()
 	if !ok {
-		return nil, fmt.Errorf("engine: no IP available in pool")
+		// Nothing measured yet, or nothing on this path is reachable. Routing by
+		// DNS is slower than routing through a chosen edge, but it works, and the
+		// alternative is the relay returning 502 for every request until a pool
+		// fills — turning a measurement gap into an outage. A domestic path can
+		// legitimately have no candidate above the floor for a while.
+		return t.e.plainTransport().RoundTrip(req)
 	}
 
 	resp, err := t.e.transportFor(entry.IP).RoundTrip(req)
@@ -78,6 +82,25 @@ func (t *Transport) penalize(entry pool.ScoredIP) {
 		return
 	}
 	t.pool.Penalize(entry.PoolID, entry.IP, t.e.cfg.Penalty)
+}
+
+// plainTransport is the fallback used while no pool has a member: ordinary DNS
+// routing, with the same timeouts as a pinned transport.
+func (e *Engine) plainTransport() *http.Transport {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.plain == nil {
+		e.plain = &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			MaxIdleConns:          32,
+			MaxIdleConnsPerHost:   16,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+		}
+	}
+	return e.plain
 }
 
 // transportFor returns the cached transport for ip, creating it on first use.

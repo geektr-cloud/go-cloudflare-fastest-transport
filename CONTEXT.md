@@ -29,11 +29,18 @@ scores.
 _Avoid_: node, entry, record
 
 **Score**:
-A single number where larger is better. Its unit follows the pool: milliseconds
-of latency inverted for the low-latency pool, bytes per second for the high-speed
-pool. Scores from the two pools are never compared. Every score in a pool is a
-real measurement — an entry that has not been measured is not in the pool.
+A single number where larger is better. Its unit follows the pool: the reciprocal
+of milliseconds for the low-latency pool (`1e6 / ms`, so it never saturates and
+halving it is the same step as doubling the latency), bytes per second for the
+high-speed pool. Scores from the two pools are never compared. Every score in a
+pool is a real measurement — an entry that has not been measured is not in the
+pool.
 _Avoid_: weight, rank, rating
+
+**Fallback transport**:
+Plain DNS routing, used when a transport pool has no member to select. It is not
+accelerated, but it is why a measurement gap is not an outage.
+_Avoid_: direct mode, passthrough
 
 ### Measurement
 
@@ -55,15 +62,21 @@ pool. A scan is how IPs enter the system.
 _Avoid_: crawl, sweep, discover
 
 **Patrol**:
-The periodic full pass: re-measure every member of both transport pools, and
-explore the address pools for new candidates. It is serialised against recruit.
+Re-measuring every member of both transport pools to refresh their scores. Its
+cost is bounded by pool capacity, so it is cheap and frequent. It is serialised
+against recruit.
 _Avoid_: refresh, recheck, monitor
 
 **Patrol intensity**:
-How much a patrol explores, relative to the number of candidates the pre-rewrite
-pool manager generated (one per `/24`, ≈6k). `1` is that volume, `0.5` is half,
-above `1` proportionally more, capped at 4. It does not scale the member pass.
+The ceiling on how many candidates one scan may probe, relative to the number the
+pre-rewrite pool manager generated (one per `/24`, ≈6k): `1` allows that volume,
+`0.5` allows half, capped at 4. A ceiling, not a quota — a scan stops once the
+pool is stocked.
 _Avoid_: effort, level, rate
+
+**Scan budget**:
+The candidate count a scan is allowed to spend, derived from patrol intensity.
+Distinct from the scan's cost, which is usually far below its budget.
 
 **Recruit**:
 A small, frequent scan aimed at replenishing the pools rather than exploring

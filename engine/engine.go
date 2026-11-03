@@ -20,12 +20,29 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/geektr-cloud/go-cloudflare-fastest-transport/netgate"
 	"github.com/geektr-cloud/go-cloudflare-fastest-transport/pool"
+)
+
+// Default floors for the two pools.
+//
+// The latency floor is expressed in latencyScore units: 250 means "hold
+// anything that answers within four seconds". It is deliberately generous,
+// because the pools rank and the transports only ever select Top-N — a mediocre
+// member is never picked while better ones exist, and it still beats having no
+// member at all when a domestic path is uniformly slow. A tight floor does not
+// improve selection; it empties the pool and makes the relay fail.
+//
+// The speed floor is in bytes per second: below 64 KiB/s a layer download is
+// better served by not pretending the edge is usable.
+const (
+	DefaultLatencyMinScore = 250
+	DefaultSpeedMinScore   = 64 << 10
 )
 
 // MaxPatrolIntensity caps how far a patrol may scale past the pre-rewrite
@@ -80,8 +97,8 @@ type Config struct {
 	SeedCount      int
 	SpeedSeedCount int
 
-	// ScanSamples / ScanInterval drive the background scan.
-	ScanSamples  int
+	// ScanInterval drives the background scan. Its volume is set by
+	// PatrolIntensity, not by a separate count: one quantity, one knob.
 	ScanInterval time.Duration
 
 	// PatrolLatencyInterval / PatrolSpeedInterval drive the two patrols.
@@ -92,13 +109,16 @@ type Config struct {
 	RecruitSamples  int
 	RecruitInterval time.Duration
 
-	// PatrolIntensity scales how much a patrol explores, measured against the
-	// pre-rewrite pool manager: 1 samples as many candidates as its Refresh
-	// did (one IP per /24 across the published ranges, ~8.3k), 0.5 samples
-	// half, above 1 proportionally more. Clamped to MaxPatrolIntensity.
+	// PatrolIntensity sets the scan budget, measured against the pre-rewrite
+	// pool manager: 1 allows as many candidates as its Refresh generated (one
+	// IP per /24 across the published ranges, ~6k), 0.5 allows half, above 1
+	// proportionally more. Clamped to MaxPatrolIntensity.
 	//
-	// Membership re-measurement is not scaled: it is bounded by the pool's
-	// capacity and is what keeps the scores honest.
+	// It is a ceiling, not a quota. A scan stops as soon as the latency pool
+	// has taken Capacity admissible results, so the budget is only spent in
+	// full when most candidates fail — which is exactly when looking longer
+	// pays. Patrol itself is not scaled: it re-measures members, whose count
+	// the pool's capacity already bounds.
 	PatrolIntensity float64
 
 	// SnapshotPath is where to persist the candidate snapshot. Empty disables
@@ -117,11 +137,25 @@ type Config struct {
 }
 
 func (c *Config) applyDefaults() {
+	// Filled field by field: an operator who sets only the floor must not have
+	// it overwritten by the default for the capacity.
 	if c.Latency.Capacity == 0 {
-		c.Latency = pool.Config{Capacity: 32, MinimumScore: 200, MaxPerPool: 4}
+		c.Latency.Capacity = 32
+	}
+	if c.Latency.MinimumScore == 0 {
+		c.Latency.MinimumScore = DefaultLatencyMinScore
+	}
+	if c.Latency.MaxPerPool == 0 {
+		c.Latency.MaxPerPool = 4
 	}
 	if c.Speed.Capacity == 0 {
-		c.Speed = pool.Config{Capacity: 8, MinimumScore: 64 << 10, MaxPerPool: 2}
+		c.Speed.Capacity = 8
+	}
+	if c.Speed.MinimumScore == 0 {
+		c.Speed.MinimumScore = DefaultSpeedMinScore
+	}
+	if c.Speed.MaxPerPool == 0 {
+		c.Speed.MaxPerPool = 2
 	}
 	if c.TopN <= 0 {
 		c.TopN = 3
@@ -133,7 +167,9 @@ func (c *Config) applyDefaults() {
 		c.SpeedProbeDuration = 3 * time.Second
 	}
 	if c.LatencyConcurrency <= 0 {
-		c.LatencyConcurrency = 16
+		// A bad path is mostly timeouts, so the sweep is latency-bound rather
+		// than CPU-bound: more workers shorten a pass without adding traffic.
+		c.LatencyConcurrency = 32
 	}
 	if c.Penalty <= 0 || c.Penalty >= 1 {
 		c.Penalty = 0.5
@@ -144,16 +180,13 @@ func (c *Config) applyDefaults() {
 	if c.SpeedSeedCount <= 0 {
 		c.SpeedSeedCount = 3
 	}
-	if c.ScanSamples <= 0 {
-		c.ScanSamples = 8
-	}
 	if c.ScanInterval <= 0 {
 		c.ScanInterval = time.Hour
 	}
 	if c.PatrolLatencyInterval <= 0 {
-		// A patrol explores as well as re-measures, so this is the cadence of a
-		// full pass — the old manager's Refresh, not a liveness check.
-		c.PatrolLatencyInterval = 30 * time.Minute
+		// Cheap: a patrol only re-measures the members the pool already holds,
+		// so this is a freshness cadence, not a discovery one.
+		c.PatrolLatencyInterval = 5 * time.Minute
 	}
 	if c.PatrolSpeedInterval <= 0 {
 		c.PatrolSpeedInterval = 30 * time.Minute
@@ -189,6 +222,7 @@ type Engine struct {
 
 	mu         sync.Mutex
 	transports map[string]*transportEntry
+	plain      *http.Transport
 
 	// patrolMu serialises patrol against recruit. A patrol is a bulk pass over
 	// every member; letting a recruit probe concurrently would have both
@@ -244,14 +278,17 @@ func (e *Engine) Initialize(ctx context.Context) error {
 		}
 	}
 
-	results := e.probeLatency(ctx, e.initialCandidates(ctx), e.cfg.SeedCount)
+	results := e.probeLatency(ctx, e.initialCandidates(ctx), e.cfg.SeedCount, e.cfg.Latency.MinimumScore)
 
 	// Candidates come from a snapshot, then from DNS, then from sampling the
-	// published ranges. Every earlier step can yield a dead list — a stale
-	// snapshot, a hostname that resolves to edges this host cannot reach — so
-	// fall back rather than fail while an unexplored range might still work.
-	if len(results) == 0 {
-		results = e.probeLatency(ctx, sampleOnePerPool(0), e.cfg.SeedCount)
+	// published ranges — and every earlier step can be short. A hostname usually
+	// resolves to a handful of addresses, and a snapshot is only as wide as the
+	// last Top-N. Topping up from the ranges matters most when those few
+	// addresses *work*: without it the relay would start with two edges and wait
+	// an hour for the first scan.
+	if need := e.cfg.SeedCount - len(results); need > 0 && ctx.Err() == nil {
+		results = append(results, e.probeLatency(ctx, sampleCandidates(seedTopUp(need)), need,
+			e.cfg.Latency.MinimumScore)...)
 	}
 
 	if len(results) == 0 {
@@ -277,6 +314,12 @@ func (e *Engine) Initialize(ctx context.Context) error {
 		e.measureSpeed(ctx, r.poolID, r.ip)
 	}
 
+	// Every candidate measured but none cleared the floor. Reporting success
+	// here would leave a transport that can only answer "no IP available".
+	if e.latency.Len() == 0 {
+		return fmt.Errorf("%w: %d candidates measured, none above the latency floor of %.0f",
+			ErrNoCandidates, len(results), e.cfg.Latency.MinimumScore)
+	}
 	return nil
 }
 
@@ -284,8 +327,18 @@ func (e *Engine) Initialize(ctx context.Context) error {
 
 // Scan explores address pools for candidates and measures both dimensions:
 // latency for everything it samples, then speed for everything reachable.
-func (e *Engine) Scan(ctx context.Context, samples int) int {
-	results := e.scanLatency(ctx, samples)
+func (e *Engine) Scan(ctx context.Context, budget int) int {
+	return e.scanCandidates(ctx, sampleCandidates(budget), e.cfg.Latency.Capacity)
+}
+
+// scanCandidates probes targets, admits what measures well and speed-probes the
+// best newcomers.
+//
+// earlyStop is how many admissible latency results the sweep needs before it is
+// pointless to keep going: the pool is stocked, and further probes only reshuffle
+// a ranking against the cost of the link the relay is meant to be accelerating.
+func (e *Engine) scanCandidates(ctx context.Context, targets []target, earlyStop int) int {
+	results := e.probeLatency(ctx, targets, earlyStop, e.cfg.Latency.MinimumScore)
 
 	admitted := 0
 	for _, r := range results {
@@ -294,10 +347,10 @@ func (e *Engine) Scan(ctx context.Context, samples int) int {
 		}
 	}
 
-	// Then measure speed for the same candidates. Serial on purpose: speed
-	// probes saturate the link, so running them together would measure each
-	// other rather than the edge.
-	for _, r := range results {
+	// Speed-probe a bounded slice of the best, the way the old manager HTTP-pinged
+	// the top of its latency results rather than everything. Serial on purpose:
+	// speed probes saturate the link, so concurrent ones measure each other.
+	for _, r := range topByScore(results, 5*e.cfg.SpeedSeedCount) {
 		if ctx.Err() != nil || !e.networkUp() {
 			break
 		}
@@ -316,58 +369,39 @@ func (e *Engine) Recruit(ctx context.Context) int {
 	e.patrolMu.Lock()
 	defer e.patrolMu.Unlock()
 
-	return e.Scan(ctx, e.cfg.RecruitSamples)
+	// RecruitSamples counts address pools, not candidates: a recruit is meant to
+	// touch many ranges shallowly rather than dig into one.
+	return e.scanCandidates(ctx, sampleOnePerPool(e.cfg.RecruitSamples), 0)
 }
 
 // Patrol re-measures every member of both pools.
 //
-// Exhaustive rather than sampled: with a bounded pool the cost is small, and a
-// sampled patrol would leave stale scores competing against fresh ones.
+// Exhaustive rather than sampled: the member count is bounded by the pools'
+// capacity, so the cost is small, and a sampled patrol would leave stale scores
+// competing against fresh ones. Discovery belongs to Scan and Recruit.
 func (e *Engine) Patrol(ctx context.Context) {
 	e.patrolMu.Lock()
 	defer e.patrolMu.Unlock()
 
 	e.patrolLatency(ctx)
 	e.patrolSpeed(ctx)
-	e.explore(ctx)
 	e.pruneTransports()
 }
 
-// explore samples candidates from the address pools and keeps what measures
-// well.
-//
-// This is the half of a patrol that finds *new* addresses; patrolLatency and
-// patrolSpeed only keep the current members honest. The volume is governed by
-// PatrolIntensity, whose reference point is the pre-rewrite pool manager's
-// candidate count (see legacyCandidateCount).
-func (e *Engine) explore(ctx context.Context) {
-	n := e.exploreSampleCount()
-	if n <= 0 {
-		return
+// seedTopUp sizes the extra sampling that tops an undersized bootstrap up to
+// SeedCount. Only a fraction of the published space is reachable from any one
+// vantage point — a measured domestic host found 6 of 30 — so the probe count
+// has to be several times the number of results wanted.
+func seedTopUp(need int) int {
+	n := need * 4
+	if n > 64 {
+		n = 64
 	}
-
-	results := e.probeLatency(ctx, sampleCandidates(n), 0)
-	if len(results) == 0 {
-		return
-	}
-
-	for _, r := range results {
-		e.recordLatency(r)
-	}
-
-	// Speed-probe a bounded slice of the newcomers, the way the old manager
-	// HTTP-pinged the top 5x its pool size rather than everything.
-	budget := 5 * e.cfg.TopN
-	for _, r := range topByScore(results, budget) {
-		if ctx.Err() != nil || !e.networkUp() {
-			return
-		}
-		e.measureSpeed(ctx, r.poolID, r.ip)
-	}
+	return n
 }
 
-// exploreSampleCount translates PatrolIntensity into a probe count.
-func (e *Engine) exploreSampleCount() int {
+// scanBudget translates PatrolIntensity into a ceiling on candidates per scan.
+func (e *Engine) scanBudget() int {
 	intensity := e.cfg.PatrolIntensity
 	if intensity <= 0 {
 		intensity = 1
@@ -413,18 +447,23 @@ type measurement struct {
 	score  float64
 }
 
-// latencyScore inverts milliseconds so that larger is better, matching the
-// pool's ordering. Sub-millisecond results are clamped rather than allowed to
-// exceed the scale.
+// latencyScore turns a measurement into the pool's ordering: 1e6/milliseconds.
+//
+// A countdown (1000-ms) looks natural and is wrong. It saturates at one second,
+// so every edge slower than that ties at zero — and a domestic relay routinely
+// lives there, where the best reachable edge answers in ~900ms and the rest in
+// 2-3s. Ties at zero turn Top-N selection into a lottery among edges that are
+// not equally good.
+//
+// The reciprocal never saturates, and it shares its shape with the penalty:
+// halving a score is the same step as doubling the latency, so a failed request
+// and a slower edge are measured on one scale.
 func latencyScore(d time.Duration) float64 {
 	ms := float64(d) / float64(time.Millisecond)
-	if ms < 0 {
-		ms = 0
+	if ms < 1 {
+		ms = 1
 	}
-	if ms > 1000 {
-		ms = 1000
-	}
-	return 1000 - ms
+	return 1e6 / ms
 }
 
 // recordLatency admits a latency result, discarding it if the gate closed while
@@ -446,19 +485,12 @@ func (e *Engine) measureSpeed(ctx context.Context, id pool.PoolID, ip string) bo
 	return e.speed.Push(pool.ScoredIP{PoolID: id, IP: ip, Score: speed})
 }
 
-// scanLatency samples address pools and probes their IPs with bounded
-// concurrency, stopping early once the latency pool has enough fresh results to
-// be worth the speed probes that follow.
-func (e *Engine) scanLatency(ctx context.Context, samples int) []measurement {
-	return e.probeLatency(ctx, sampleOnePerPool(samples), 0)
-}
-
 // probeLatency probes targets with LatencyConcurrency workers.
 //
 // earlyStop > 0 cancels the remaining probes once that many successes have been
 // collected; initialization uses it to avoid probing every pool when ten
 // answers would already open the transport.
-func (e *Engine) probeLatency(ctx context.Context, targets []target, earlyStop int) []measurement {
+func (e *Engine) probeLatency(ctx context.Context, targets []target, earlyStop int, minScore float64) []measurement {
 	if len(targets) == 0 || !e.networkUp() {
 		return nil
 	}
@@ -490,10 +522,17 @@ func (e *Engine) probeLatency(ctx context.Context, targets []target, earlyStop i
 			if !ok {
 				return
 			}
+			score := latencyScore(d)
 
 			mu.Lock()
-			results = append(results, measurement{poolID: t.poolID, ip: t.ip, score: latencyScore(d)})
-			reached := int(done.Add(1))
+			results = append(results, measurement{poolID: t.poolID, ip: t.ip, score: score})
+			// Only a result the pool would actually take counts towards the
+			// early stop; otherwise a run of slow-but-alive candidates ends the
+			// sweep with nothing admitted.
+			reached := int(done.Load())
+			if score >= minScore {
+				reached = int(done.Add(1))
+			}
 			mu.Unlock()
 
 			if earlyStop > 0 && reached >= earlyStop {
@@ -519,7 +558,7 @@ func (e *Engine) Start(ctx context.Context) {
 		run      func(context.Context)
 	}{
 		{e.cfg.RecruitInterval, func(ctx context.Context) { e.Recruit(ctx) }},
-		{e.cfg.ScanInterval, func(ctx context.Context) { e.Scan(ctx, e.cfg.ScanSamples) }},
+		{e.cfg.ScanInterval, func(ctx context.Context) { e.Scan(ctx, e.scanBudget()) }},
 		{e.cfg.PatrolLatencyInterval, e.patrolLatency},
 		{e.cfg.PatrolSpeedInterval, e.patrolSpeed},
 		{e.cfg.SnapshotInterval, func(context.Context) { e.saveSnapshot() }},
@@ -566,6 +605,9 @@ func (e *Engine) Close() {
 	for ip, entry := range e.transports {
 		entry.transport.CloseIdleConnections()
 		delete(e.transports, ip)
+	}
+	if e.plain != nil {
+		e.plain.CloseIdleConnections()
 	}
 }
 

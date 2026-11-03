@@ -1,46 +1,53 @@
-# Scale patrol exploration against the pre-rewrite candidate volume
+# Patrol intensity sets the scan's candidate budget
 
-A patrol does two jobs, and only one of them is worth a knob:
+`PatrolIntensity` (default `1`) bounds how many candidates one **scan** may
+probe. The reference point is the **pre-rewrite pool manager's candidate count**:
+one random IP per `/24` across the published ranges, which with the current list
+is 5956 — the "~6000 candidates" its own comments cited. So `1` allows the volume
+of candidate set the code this replaced would have generated, `0.5` allows half,
+and above 1 allows proportionally more, capped at `MaxPatrolIntensity = 4`.
 
-- **Re-measure members.** Bounded by pool capacity (tens of addresses), and it is
-  what keeps scores from going stale. Never scaled.
-- **Explore the address pools** for addresses worth holding. Unbounded, and the
-  expensive half.
+Measuring the knob against old behaviour rather than against some new quantity is
+the point: an operator tuning it has a reference they already know.
 
-`PatrolIntensity` (default `1`) scales the exploration. The reference point is
-the **pre-rewrite pool manager's candidate count**: one random IP per `/24`
-across the published ranges, which with the current list is 5956 — the "~6000
-candidates" its own comments cited. So `1` means "the same volume of candidates
-that the code this replaced would have generated", `0.5` means half, and above 1
-means proportionally more.
+## It is a ceiling, not a quota
 
-Measuring the knob against the old behaviour rather than against "every member
-once" is the point: an operator tuning this has a reference they already know.
-A `1` that means some new quantity is a number nobody can reason about.
+A scan stops as soon as the latency pool has taken as many **admissible** results
+as it has capacity. Past that point additional probes only reshuffle a ranking
+that is already stocked, and the bill is paid in the bandwidth the relay exists to
+accelerate. The budget is therefore spent in full exactly when most candidates
+fail — the case where looking longer genuinely pays.
 
-The sample is drawn weighted by range size rather than one-per-`/24` in range
-order. For a sample that is a fraction of the address space the two are
-statistically alike, and weighting avoids a long patrol favouring whichever
-prefixes happen to be listed first.
+`admissible` matters: the early stop counts only results at or above the pool's
+floor. Counting every success would let a run of alive-but-slow candidates end the
+sweep with nothing admitted, which is the failure this knob is supposed to avoid.
+
+Sampling is drawn weighted by range size rather than one-per-`/24` in list order.
+For a sample that is a fraction of the address space the two are statistically
+alike, and weighting avoids a long scan favouring whichever prefixes happen to be
+listed first.
+
+## Naming
+
+The key is `patrol_intensity` because that is what it was called when the
+requirement was written, but a patrol does not explore — it re-measures members,
+whose count the pool's capacity already bounds. Discovery belongs to the scan.
+The name is a historical artefact; the mechanic is "budget of a scan".
 
 ## The cap
 
-`MaxPatrolIntensity = 4`. The old `Refresh` probed every candidate four times
-(`TCPPing` ×4), so one patrol at intensity 4 issues the same order of probes that
-a single old-style refresh did end to end. Past that a patrol stops being a
+`MaxPatrolIntensity = 4`: the old `Refresh` probed every candidate four times
+(`TCPPing` ×4), so one scan at intensity 4 issues the same order of probes a
+single old-style refresh did end to end. Past that a scan stops being a
 maintenance pass and becomes a continuous crawl of the address space.
 
 ## Consequences
 
-- A patrol at intensity 1 is several thousand probes, so its interval is the
-  cadence of a full pass (default 30 minutes), not a liveness check. Raising the
-  intensity without raising the interval turns the relay into a crawler.
-- Members are re-measured on every patrol regardless of intensity, so
-  `0.5` does not mean "half the scores are current" — it means "half the
-  exploration".
+- On a good path a scan finishes in tens of probes and never approaches its
+  budget; the knob is inert there and matters on bad paths.
+- On a path where most candidates fail, one scan at intensity 1 is several
+  thousand probes and takes minutes. `cf.scan_interval` (default hourly) is the
+  dial that turns that into a duty cycle.
 - Patrol holds a lock that **recruit waits on**: both are bulk measurements over
   the same links, and a speed probe saturates the link, so concurrent runs
-  measure each other. Scan is deliberately not serialised — it runs hourly and
-  queueing it would delay discovery for no gain.
-- This supersedes ADR-0005's "patrol is exhaustive" only for exploration; the
-  member pass is still complete.
+  measure each other. Scan is deliberately not serialised.

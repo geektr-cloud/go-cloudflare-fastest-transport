@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -103,20 +105,67 @@ func (f *fakeProber) setAll(latency time.Duration, speed float64) {
 	f.defSpd = speed
 }
 
-func TestLatencyScoreInvertsMilliseconds(t *testing.T) {
+func TestLatencyScoreIsReciprocal(t *testing.T) {
 	cases := []struct {
 		d    time.Duration
 		want float64
 	}{
-		{0, 1000},
-		{50 * time.Millisecond, 950},
-		{800 * time.Millisecond, 200},
-		{1500 * time.Millisecond, 0}, // clamped, not negative
+		{0, 1e6},                      // clamped to 1ms, not +Inf
+		{500 * time.Microsecond, 1e6}, // still 1ms
+		{50 * time.Millisecond, 20000},
+		{1 * time.Second, 1000},
+		{4 * time.Second, 250},
 	}
 	for _, c := range cases {
 		if got := latencyScore(c.d); got != c.want {
 			t.Errorf("latencyScore(%v) = %v, want %v", c.d, got, c.want)
 		}
+	}
+}
+
+// The old countdown saturated at one second, so every edge slower than that
+// tied at zero and Top-N became a lottery. A domestic relay lives in that band.
+func TestLatencyScoreKeepsResolvingPastOneSecond(t *testing.T) {
+	for _, ms := range []float64{1000, 1100, 1500, 2500, 6000} {
+		if latencyScore(time.Duration(ms)*time.Millisecond) <= 0 {
+			t.Fatalf("%vms scored at or below zero", ms)
+		}
+	}
+	if !(latencyScore(1200*time.Millisecond) > latencyScore(2600*time.Millisecond)) {
+		t.Fatal("1.2s no longer outranks 2.6s")
+	}
+}
+
+// A path can be uniformly slow; the floor must not be the thing that empties
+// the pool, or the relay has nothing to select from.
+func TestSlowPathStillFillsThePool(t *testing.T) {
+	f := newFake()
+	f.setAll(1100*time.Millisecond, 1<<20) // ~1.1s TTFB, as measured on a CN host
+
+	e, err := New(Config{SeedCount: 6, SpeedSeedCount: 2}, f, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Initialize(context.Background()); err != nil {
+		t.Fatalf("Initialize on a slow path: %v", err)
+	}
+	if e.latency.Len() == 0 {
+		t.Fatal("pool empty on a 1.1s path")
+	}
+}
+
+// Initialize reports failure when every measurement is below the floor, rather
+// than handing back a transport that can only say "no IP available".
+func TestInitializeFailsWhenNothingClearsTheFloor(t *testing.T) {
+	f := newFake()
+	f.setAll(30*time.Second, 1<<20)
+
+	e, err := New(Config{SeedCount: 2}, f, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Initialize(context.Background()); !errors.Is(err, ErrNoCandidates) {
+		t.Fatalf("Initialize = %v, want ErrNoCandidates", err)
 	}
 }
 
@@ -321,9 +370,10 @@ func TestPatrolEvictsDegradedEntry(t *testing.T) {
 
 	entry := e.latency.TopN(1)[0]
 
-	// 900ms → score 100, below the 200 floor.
+	// 10s → score 100, below the 250 floor. (Under the reciprocal score a
+	// 900ms edge is a *good* one, so this has to be genuinely degraded.)
 	f.mu.Lock()
-	f.latency[entry.IP] = 900 * time.Millisecond
+	f.latency[entry.IP] = 10 * time.Second
 	f.mu.Unlock()
 
 	e.patrolLatency(context.Background())
@@ -403,7 +453,8 @@ func TestStartRunsUntilCancelled(t *testing.T) {
 	}
 }
 
-func TestTransportRequiresAPool(t *testing.T) {
+// An empty pool routes by DNS instead of failing the request.
+func TestTransportWithEmptyPoolFallsBack(t *testing.T) {
 	f := newFake()
 	e, _ := New(Config{}, f, nil)
 
@@ -411,7 +462,16 @@ func TestTransportRequiresAPool(t *testing.T) {
 	if tr.TransportPoolSize() != 0 {
 		t.Fatal("expected an empty pool")
 	}
-	if _, err := tr.RoundTrip(newRequest(t)); err == nil {
-		t.Fatal("expected an error with no IPs available")
+	if _, ok := tr.selectIP(); ok {
+		t.Fatal("selectIP returned a member from an empty pool")
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:1/", nil)
+	_, err := tr.RoundTrip(req)
+	if err == nil {
+		t.Fatal("expected the fallback to attempt a connection and fail on it")
+	}
+	if strings.Contains(err.Error(), "no IP available") {
+		t.Fatalf("fallback not taken: %v", err)
 	}
 }

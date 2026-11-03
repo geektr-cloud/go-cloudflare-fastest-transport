@@ -205,7 +205,7 @@ func TestCloseWritesSnapshot(t *testing.T) {
 
 // --- patrol intensity ---
 
-func TestExploreSampleCount(t *testing.T) {
+func TestScanBudget(t *testing.T) {
 	baseline := legacyCandidateCount()
 	if baseline < 1000 {
 		t.Fatalf("legacy candidate count collapsed to %d; the baseline is meant to be one per /24", baseline)
@@ -225,7 +225,7 @@ func TestExploreSampleCount(t *testing.T) {
 
 	for _, c := range cases {
 		e, _ := New(Config{PatrolIntensity: c.intensity}, newFake(), nil)
-		if got := e.exploreSampleCount(); got != c.want {
+		if got := e.scanBudget(); got != c.want {
 			t.Errorf("intensity %v → %d samples, want %d", c.intensity, got, c.want)
 		}
 	}
@@ -278,8 +278,9 @@ func TestSampleCandidatesSpread(t *testing.T) {
 	}
 }
 
-// A patrol must find addresses that were not already members.
-func TestPatrolExploresNewCandidates(t *testing.T) {
+// Discovery belongs to Scan: a patrol only re-measures what is already held, so
+// it must never silently change the pool's membership.
+func TestScanFindsNewCandidatesAndPatrolDoesNot(t *testing.T) {
 	f := newFake()
 	f.setAll(30*time.Millisecond, 1<<20)
 
@@ -290,9 +291,55 @@ func TestPatrolExploresNewCandidates(t *testing.T) {
 
 	before := e.latency.Len()
 	e.Patrol(context.Background())
+	if e.latency.Len() != before {
+		t.Fatalf("patrol changed membership: %d → %d", before, e.latency.Len())
+	}
 
+	if e.Scan(context.Background(), e.scanBudget()) == 0 {
+		t.Fatal("scan admitted nothing")
+	}
 	if e.latency.Len() <= before {
-		t.Fatalf("patrol added nothing: %d → %d", before, e.latency.Len())
+		t.Fatalf("scan added nothing: %d → %d", before, e.latency.Len())
+	}
+}
+
+// The budget is a ceiling, not a quota: a scan stops as soon as the pool is
+// stocked, which is what keeps a 6k-candidate budget from turning into a
+// continuous crawl of the address space.
+func TestScanStopsOnceThePoolIsStocked(t *testing.T) {
+	f := newFake()
+	f.setAll(30*time.Millisecond, 1<<20)
+
+	e, _ := New(Config{PatrolIntensity: 1}, f, nil)
+	if err := e.Initialize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.latencyCall.Store(0)
+
+	budget := e.scanBudget()
+	if budget < 1000 {
+		t.Fatalf("budget collapsed to %d", budget)
+	}
+	e.Scan(context.Background(), budget)
+
+	// Concurrency is 32, so the sweep may overshoot the stop by one wave.
+	limit := int32(e.Config().Latency.Capacity + e.Config().LatencyConcurrency)
+	if got := f.latencyCall.Load(); got > limit {
+		t.Fatalf("scan probed %d candidates for a pool of %d (limit %d): the budget is being spent in full",
+			got, e.Config().Latency.Capacity, limit)
+	}
+}
+
+// A run of alive-but-slow candidates must not end the sweep early: the early
+// stop counts only results the pool would actually take.
+func TestScanEarlyStopIgnoresResultsBelowTheFloor(t *testing.T) {
+	f := newFake()
+	f.setAll(30*time.Second, 1<<20) // every candidate is below the floor
+
+	e, _ := New(Config{Latency: pool.Config{MinimumScore: 250}}, f, nil)
+	targets := sampleCandidates(200)
+	if got := e.probeLatency(context.Background(), targets, 1, e.Config().Latency.MinimumScore); len(got) != 200 {
+		t.Fatalf("stopped after %d of 200 results: a below-floor result counts as a success", len(got))
 	}
 }
 
