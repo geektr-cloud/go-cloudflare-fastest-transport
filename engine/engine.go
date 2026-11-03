@@ -348,9 +348,9 @@ func (e *Engine) Scan(ctx context.Context, budget int) int {
 	// (ADR-0015).
 	r := e.scanCandidates(ctx, sampleCandidates(budget))
 
-	// probed is the number that matters: the budget is a ceiling, and a healthy
-	// path stops far below it. Reporting budget instead would read as "5956
-	// probes were issued" when a few hundred were.
+	// probed is the number that matters, not the budget: a sweep issues exactly
+	// as many probes as it has targets, and printing the budget alongside would
+	// only invite the two to be confused.
 	e.logf("scan: %d probed, %d responded, %d admitted in %s (latency=%d speed=%d)",
 		r.probed, r.responded, r.admitted, time.Since(start).Round(100*time.Millisecond),
 		e.latency.Len(), e.speed.Len())

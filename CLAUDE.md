@@ -30,7 +30,9 @@ v0.2 behaviours (atomic `Refresh`, consecutive-failure banning, final
 undo the redesign.
 
 - `pool/` — `ScoredIP` store: capacity, `MaxPerPool`, `MinimumScore`, penalty.
-  Plus `AddressPools()` and `SampleFromCIDR()`. Pure data — no I/O, no
+  Plus `AddressPools()` and `SampleFromCIDR()`. The range list is not a copy of
+  Cloudflare's published `ips-v4`: `172.64.0.0/14`, not `/13`, because the upper
+  half serves nothing (ADR-0016). Pure data — no I/O, no
   goroutines, no clocks. There is no "unmeasured" state: entries are probed
   before admission (ADR-0007).
 - `netgate/` — one verdict, "is this host's network up". Gates measurement
