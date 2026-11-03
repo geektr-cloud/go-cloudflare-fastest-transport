@@ -35,6 +35,9 @@ undo the redesign.
   before admission (ADR-0007).
 - `netgate/` — one verdict, "is this host's network up". Gates measurement
   only, never traffic (ADR-0002). Closed while callers must discard results.
+- `probe/` — measures one IP: latency (time to first byte) or speed (sustained
+  bytes/sec). Forces the dial target while keeping the URL's host for SNI and
+  the Host header.
 
 ## Key Design Decisions
 

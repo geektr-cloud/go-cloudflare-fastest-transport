@@ -93,6 +93,7 @@ Implemented so far:
 - [`pool/`](../pool/) — the `ScoredIP` store, CF address pools, CIDR sampling.
   Pure data: no I/O, no goroutines, no clocks.
 - [`netgate/`](../netgate/) — the reachability gate. Gates measurement only.
+- [`probe/`](../probe/) — one-IP latency and speed measurement.
 
 Everything below is still design.
 
