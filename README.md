@@ -18,9 +18,21 @@ with vocabulary in [CONTEXT.md](CONTEXT.md) and decisions in
 | `netgate/` | implemented — reachability gate (ADR-0002) |
 | `probe/` | implemented — latency and speed probes |
 | `engine/` | implemented — initialization, scan / patrol / recruit, transports |
+| `cmd/cf-check` | implemented — end-to-end sanity check against the real network |
 
 `pool/` is pure data: no I/O, no goroutines started, no clocks. It is safe to
 use before any of the network-facing packages exist.
+
+## Try it
+
+```bash
+go run ./cmd/cf-check                 # bootstrap, print both pools
+go run ./cmd/cf-check -scan 8 -json   # also scan, machine-readable
+```
+
+`cf-check` is the smallest end-to-end consumer: it runs the reachability gate,
+both probe kinds and the pools against the real network, then prints what the
+engine settled on. Use it to check a path before pointing traffic at it.
 
 ## Install
 
