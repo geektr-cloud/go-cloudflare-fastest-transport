@@ -146,7 +146,7 @@ func (c *Config) applyDefaults() {
 	// Filled field by field: an operator who sets only the floor must not have
 	// it overwritten by the default for the capacity.
 	if c.Latency.Capacity == 0 {
-		c.Latency.Capacity = 32
+		c.Latency.Capacity = 64
 	}
 	if c.Latency.MinimumScore == 0 {
 		c.Latency.MinimumScore = DefaultLatencyMinScore
@@ -342,7 +342,11 @@ func (e *Engine) Initialize(ctx context.Context) error {
 // latency for everything it samples, then speed for everything reachable.
 func (e *Engine) Scan(ctx context.Context, budget int) int {
 	start := time.Now()
-	r := e.scanCandidates(ctx, sampleCandidates(budget), e.cfg.Latency.Capacity)
+	// The sweep runs to the end of its budget even once the pool is full: a
+	// full pool still has a worst member, and only new measurements can replace
+	// it. The budget — not the pool's fill level — is what bounds the cost
+	// (ADR-0015).
+	r := e.scanCandidates(ctx, sampleCandidates(budget))
 
 	// probed is the number that matters: the budget is a ceiling, and a healthy
 	// path stops far below it. Reporting budget instead would read as "5956
@@ -355,13 +359,10 @@ func (e *Engine) Scan(ctx context.Context, budget int) int {
 }
 
 // scanCandidates probes targets, admits what measures well and speed-probes the
-// best newcomers.
-//
-// earlyStop is how many admissible latency results the sweep needs before it is
-// pointless to keep going: the pool is stocked, and further probes only reshuffle
-// a ranking against the cost of the link the relay is meant to be accelerating.
-func (e *Engine) scanCandidates(ctx context.Context, targets []target, earlyStop int) scanReport {
-	results, probed := e.probeLatency(ctx, targets, earlyStop, e.cfg.Latency.MinimumScore)
+// best newcomers. It probes every target it was given: bounding the sweep is the
+// caller's job, through the budget.
+func (e *Engine) scanCandidates(ctx context.Context, targets []target) scanReport {
+	results, probed := e.probeLatency(ctx, targets, 0, e.cfg.Latency.MinimumScore)
 
 	report := scanReport{probed: probed, responded: len(results)}
 	for _, r := range results {
@@ -401,7 +402,7 @@ func (e *Engine) Recruit(ctx context.Context) int {
 
 	// RecruitSamples counts address pools, not candidates: a recruit is meant to
 	// touch many ranges shallowly rather than dig into one.
-	return e.scanCandidates(ctx, sampleOnePerPool(e.cfg.RecruitSamples), 0).admitted
+	return e.scanCandidates(ctx, sampleOnePerPool(e.cfg.RecruitSamples)).admitted
 }
 
 // Patrol re-measures every member of both pools.

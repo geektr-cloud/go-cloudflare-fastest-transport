@@ -303,30 +303,26 @@ func TestScanFindsNewCandidatesAndPatrolDoesNot(t *testing.T) {
 	}
 }
 
-// The budget is a ceiling, not a quota: a scan stops as soon as the pool is
-// stocked, which is what keeps a 6k-candidate budget from turning into a
-// continuous crawl of the address space.
-func TestScanStopsOnceThePoolIsStocked(t *testing.T) {
+// A full pool is not a reason to stop: it still has a worst member, and only a
+// fresh measurement can replace it. The budget is what bounds the sweep.
+func TestScanSpendsItsBudgetEvenWhenThePoolIsFull(t *testing.T) {
 	f := newFake()
 	f.setAll(30*time.Millisecond, 1<<20)
 
-	e, _ := New(Config{PatrolIntensity: 1}, f, nil)
+	e, _ := New(Config{SeedCount: 4, Latency: pool.Config{Capacity: 4, MaxPerPool: 4}}, f, nil)
 	if err := e.Initialize(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	f.latencyCall.Store(0)
-
-	budget := e.scanBudget()
-	if budget < 1000 {
-		t.Fatalf("budget collapsed to %d", budget)
+	// Fill it.
+	e.Scan(context.Background(), 200)
+	if e.latency.Len() != 4 {
+		t.Fatalf("pool is not full: %d", e.latency.Len())
 	}
-	e.Scan(context.Background(), budget)
 
-	// Concurrency is 32, so the sweep may overshoot the stop by one wave.
-	limit := int32(e.Config().Latency.Capacity + e.Config().LatencyConcurrency)
-	if got := f.latencyCall.Load(); got > limit {
-		t.Fatalf("scan probed %d candidates for a pool of %d (limit %d): the budget is being spent in full",
-			got, e.Config().Latency.Capacity, limit)
+	f.latencyCall.Store(0)
+	e.Scan(context.Background(), 120)
+	if got := f.latencyCall.Load(); got != 120 {
+		t.Fatalf("probed %d of a 120 budget with a full pool: the sweep stopped at the fill level", got)
 	}
 }
 

@@ -1,5 +1,11 @@
 # Patrol intensity sets the scan's candidate budget
 
+> **Superseded in part by [ADR-0015](0015-a-scan-spends-its-budget.md).** The
+> budget still anchors to the pre-rewrite candidate count, but the early stop
+> described below ("a ceiling, not a quota") was removed: a scan now spends its
+> whole budget. The reasoning is kept because the anchor is still in force.
+
+
 `PatrolIntensity` (default `1`) bounds how many candidates one **scan** may
 probe. The reference point is the **pre-rewrite pool manager's candidate count**:
 one random IP per `/24` across the published ranges, which with the current list

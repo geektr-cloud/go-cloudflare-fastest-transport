@@ -514,14 +514,13 @@ func TestStartScansBeforeStartingTheLoops(t *testing.T) {
 	}
 
 	// The scan admitted into an empty pool, so it must have probed more than the
-	// seed did; and it must have stopped at capacity rather than at the 6k budget.
+	// seed did, and it must have spent its whole budget.
 	probed := f.latencyCall.Load() - seeded
 	if probed < 2 {
 		t.Fatalf("only %d probes after Initialize: the initial scan did not explore", probed)
 	}
-	if probed > int32(e.Config().Latency.Capacity+e.Config().LatencyConcurrency) {
-		t.Fatalf("%d probes for a pool of %d: the budget is being spent in full",
-			probed, e.Config().Latency.Capacity)
+	if want := int32(e.scanBudget()); probed != want {
+		t.Fatalf("%d probes for a budget of %d: the sweep stopped short", probed, want)
 	}
 }
 
