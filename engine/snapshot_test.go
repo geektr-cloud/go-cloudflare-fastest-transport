@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -204,25 +205,28 @@ func TestCloseWritesSnapshot(t *testing.T) {
 
 // --- patrol intensity ---
 
-func TestPatrolPlanCount(t *testing.T) {
+func TestExploreSampleCount(t *testing.T) {
+	baseline := legacyCandidateCount()
+	if baseline < 1000 {
+		t.Fatalf("legacy candidate count collapsed to %d; the baseline is meant to be one per /24", baseline)
+	}
+
 	cases := []struct {
 		intensity float64
-		members   int
 		want      int
 	}{
-		{1, 10, 10},
-		{0.5, 10, 5},
-		{0.1, 10, 1}, // never zero: a patrol that measures nothing is pointless
-		{2, 10, 20},
-		{4, 10, 40},
-		{99, 10, 40}, // clamped to MaxPatrolIntensity
+		{1, baseline},
+		{0.5, baseline / 2},
+		{0.1, int(math.Round(float64(baseline) * 0.1))},
+		{2, baseline * 2},
+		{4, baseline * 4},
+		{1000, baseline * 4}, // clamped
 	}
 
 	for _, c := range cases {
 		e, _ := New(Config{PatrolIntensity: c.intensity}, newFake(), nil)
-		if got := len(e.patrolPlan(c.members)); got != c.want {
-			t.Errorf("intensity %v over %d members → %d probes, want %d",
-				c.intensity, c.members, got, c.want)
+		if got := e.exploreSampleCount(); got != c.want {
+			t.Errorf("intensity %v → %d samples, want %d", c.intensity, got, c.want)
 		}
 	}
 }
@@ -234,59 +238,87 @@ func TestPatrolIntensityClamped(t *testing.T) {
 	}
 }
 
-// Repeats are averaged, so intensity above 1 means a less noisy score, not a
-// different one.
-func TestPatrolAveragesRepeatedMeasurements(t *testing.T) {
-	f := newFake()
-	f.setAll(20*time.Millisecond, 1<<20)
-
-	e, _ := New(Config{TopN: 1, SeedCount: 1, SpeedSeedCount: 1, PatrolIntensity: 1}, f, nil)
-	if err := e.Initialize(context.Background()); err != nil {
-		t.Fatal(err)
+// The baseline is derived from the range list, so it tracks prefixes appearing
+// or disappearing rather than being a number nobody can explain.
+func TestLegacyCandidateCountMatchesPer24Blocks(t *testing.T) {
+	want := 0
+	for _, ap := range pool.AddressPools() {
+		ones, bits := ap.CIDR.Mask.Size()
+		if bits-ones < 8 {
+			want++
+			continue
+		}
+		want += 1 << (24 - ones)
 	}
-
-	entry := e.latency.TopN(1)[0]
-	before := entry.Score
-
-	// Now intensity 2 with a slower link: the average must land between.
-	e.cfg.PatrolIntensity = 2
-	f.setAll(40*time.Millisecond, 1<<20)
-	e.patrolLatency(context.Background())
-
-	after, ok := e.latency.Get(entry.PoolID, entry.IP)
-	if !ok {
-		t.Fatal("entry disappeared")
-	}
-	if after.Score >= before {
-		t.Fatalf("score did not reflect the slower link: %v → %v", before, after.Score)
-	}
-
-	// 40ms → 960; averaging identical samples must land exactly there.
-	if after.Score < 950 || after.Score > 970 {
-		t.Fatalf("averaged score = %v, want ≈960", after.Score)
+	if got := legacyCandidateCount(); got != want {
+		t.Fatalf("legacyCandidateCount = %d, want %d", got, want)
 	}
 }
 
-func TestPatrolPartialCoversSubset(t *testing.T) {
-	f := newFake()
-	f.setAll(20*time.Millisecond, 1<<20)
+func TestSampleCandidatesSpread(t *testing.T) {
+	samples := sampleCandidates(500)
+	if len(samples) != 500 {
+		t.Fatalf("got %d samples", len(samples))
+	}
 
-	e, _ := New(Config{SeedCount: 8, SpeedSeedCount: 1, PatrolIntensity: 0.5}, f, nil)
+	// Every sample must belong to a published range and carry that range's ID.
+	for _, s := range samples {
+		if pool.PoolIDForIP(s.ip) != s.poolID {
+			t.Fatalf("%s attributed to pool %d, want %d", s.ip, s.poolID, pool.PoolIDForIP(s.ip))
+		}
+	}
+
+	// Not all from one range: sampling is weighted, not exclusive.
+	pools := map[pool.PoolID]bool{}
+	for _, s := range samples {
+		pools[s.poolID] = true
+	}
+	if len(pools) < 3 {
+		t.Fatalf("samples came from only %d ranges", len(pools))
+	}
+}
+
+// A patrol must find addresses that were not already members.
+func TestPatrolExploresNewCandidates(t *testing.T) {
+	f := newFake()
+	f.setAll(30*time.Millisecond, 1<<20)
+
+	e, _ := New(Config{SeedCount: 1, SpeedSeedCount: 1, PatrolIntensity: 0.01}, f, nil)
 	if err := e.Initialize(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 
-	members := e.latency.Len()
-	before := f.latencyCall.Load()
+	before := e.latency.Len()
+	e.Patrol(context.Background())
 
+	if e.latency.Len() <= before {
+		t.Fatalf("patrol added nothing: %d → %d", before, e.latency.Len())
+	}
+}
+
+// Intensity scales the exploration only; every member is still re-measured, or
+// scores would rot for the sake of a smaller probe count.
+func TestPatrolAlwaysRemeasuresMembers(t *testing.T) {
+	f := newFake()
+	f.setAll(20*time.Millisecond, 1<<20)
+
+	e, _ := New(Config{SeedCount: 4, SpeedSeedCount: 1, PatrolIntensity: 0.001}, f, nil)
+	if err := e.Initialize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	members := e.latency.All()
+	f.setAll(5*time.Millisecond, 1<<20)
 	e.patrolLatency(context.Background())
 
-	probes := int(f.latencyCall.Load() - before)
-	if probes >= members {
-		t.Fatalf("intensity 0.5 probed %d of %d members", probes, members)
-	}
-	if probes == 0 {
-		t.Fatal("intensity 0.5 probed nothing")
+	for _, m := range members {
+		got, ok := e.latency.Get(m.PoolID, m.IP)
+		if !ok {
+			t.Fatalf("member %s disappeared", m.IP)
+		}
+		if got.Score <= m.Score {
+			t.Fatalf("member %s was not re-measured: %v → %v", m.IP, m.Score, got.Score)
+		}
 	}
 }
 

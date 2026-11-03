@@ -21,9 +21,11 @@ reasons to run:
 - A scan never replaces the pool. It *offers* results, and the pool applies its
   own minimum score and capacity. There is no atomic swap, so a bad scan degrades
   the pool gradually instead of replacing it wholesale.
-- Patrol is exhaustive, not sampled. With a small pool the cost is bounded, and a
-  sampled patrol would leave stale scores in place while a stale entry competes
-  for selection against fresh ones.
+- Patrol re-measures every member, not a sample of them. With a small pool the
+  cost is bounded, and a sampled patrol would leave stale scores in place while a
+  stale entry competes for selection against fresh ones.
+  *(Amended by [ADR-0009](0009-patrol-intensity.md): a patrol also explores the
+  address pools, and that half is scalable. The member pass stays complete.)*
 - Initialization is not a special case of scan: it has a different success
   condition (enough entries to open the transport) and is allowed to block
   startup, which a background scan must never do.

@@ -6,6 +6,12 @@ import (
 )
 
 // Cloudflare's published IPv4 ranges.
+//
+// These must not overlap. An earlier draft collapsed 104.16.0.0/13 +
+// 104.24.0.0/14 into a single /12 and added a /16 inside the /14, which made one
+// address belong to several pools at once: sampled from one, attributed to
+// another. PoolIDForIP prefers the longest prefix as a guard, but the list
+// itself should not need the guard.
 var cfCIDRs = []string{
 	"173.245.48.0/20",
 	"103.21.244.0/22",
@@ -18,11 +24,10 @@ var cfCIDRs = []string{
 	"197.234.240.0/22",
 	"198.41.128.0/17",
 	"162.158.0.0/15",
-	"104.16.0.0/12",
+	"104.16.0.0/13",
+	"104.24.0.0/14",
 	"172.64.0.0/13",
 	"131.0.72.0/22",
-	"104.24.0.0/14",
-	"104.28.0.0/16",
 }
 
 // AddressPool is one Cloudflare CIDR range, identified by its network address.
@@ -129,15 +134,28 @@ func PoolIDFromIP(ip net.IP) PoolID {
 
 // PoolIDForIP maps a textual IP onto the address pool that contains it, falling
 // back to the IP's own value when no published range covers it.
+//
+// The longest matching prefix wins, so a nested range cannot shadow the pool an
+// address was actually sampled from.
 func PoolIDForIP(ip string) PoolID {
 	parsed := net.ParseIP(ip).To4()
 	if parsed == nil {
 		return 0
 	}
+
+	best := PoolID(0)
+	bestOnes := -1
 	for _, ap := range AddressPools() {
-		if ap.CIDR.Contains(parsed) {
-			return ap.ID
+		if !ap.CIDR.Contains(parsed) {
+			continue
 		}
+		ones, _ := ap.CIDR.Mask.Size()
+		if ones > bestOnes {
+			best, bestOnes = ap.ID, ones
+		}
+	}
+	if bestOnes >= 0 {
+		return best
 	}
 	return PoolIDFromIP(parsed)
 }

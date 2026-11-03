@@ -1,30 +1,46 @@
-# Make patrol intensity configurable, and let it block recruit
+# Scale patrol exploration against the pre-rewrite candidate volume
 
-ADR-0005 decided patrol is exhaustive because a stale score competing against a
-fresh one is worse than the extra probes. Two adjustments came out of running it:
+A patrol does two jobs, and only one of them is worth a knob:
 
-**Intensity.** The cost of an exhaustive patrol is fixed by pool size, which is
-wrong for hosts that cannot afford it — a small VPS on a metered link pays the
-same as a datacenter box. So `cf.patrol_intensity` (default `1`) scales the
-measurement volume: `0.5` measures a random half of the members, `1` measures
-each once, and above `1` each member is measured repeatedly and the results
-averaged, which reduces noise instead of changing the ranking.
+- **Re-measure members.** Bounded by pool capacity (tens of addresses), and it is
+  what keeps scores from going stale. Never scaled.
+- **Explore the address pools** for addresses worth holding. Unbounded, and the
+  expensive half.
 
-The scale is capped at `4` (`MaxPatrolIntensity`). Cost is linear in intensity
-while the reduction in noise is not: four samples already average out most of the
-jitter a path shows, and beyond that a patrol spends real bandwidth refining a
-number that only needs to be roughly right.
+`PatrolIntensity` (default `1`) scales the exploration. The reference point is
+the **pre-rewrite pool manager's candidate count**: one random IP per `/24`
+across the published ranges, which with the current list is 5956 — the "~6000
+candidates" its own comments cited. So `1` means "the same volume of candidates
+that the code this replaced would have generated", `0.5` means half, and above 1
+means proportionally more.
 
-Below `1` the subset is drawn at random rather than taken from the front, so
-every member gets re-measured eventually instead of the same few carrying fresh
-scores while the rest rot. This is a deliberate weakening of ADR-0005: at
-intensity < 1 the pool tolerates staleness in exchange for a bounded cost.
+Measuring the knob against the old behaviour rather than against "every member
+once" is the point: an operator tuning this has a reference they already know.
+A `1` that means some new quantity is a number nobody can reason about.
 
-**Mutual exclusion.** Patrol and recruit both run bulk measurements over the same
-links. Running them concurrently makes both numbers wrong — speed probes in
-particular saturate the link and would measure each other — so a recruit waits
-for a patrol in progress. A patrol does not wait for a recruit: patrol is the one
-that keeps scores from going stale, and it is longer.
+The sample is drawn weighted by range size rather than one-per-`/24` in range
+order. For a sample that is a fraction of the address space the two are
+statistically alike, and weighting avoids a long patrol favouring whichever
+prefixes happen to be listed first.
 
-Scan is deliberately not blocked. It runs hourly, and making it queue behind a
-patrol would delay discovery of new addresses for no gain.
+## The cap
+
+`MaxPatrolIntensity = 4`. The old `Refresh` probed every candidate four times
+(`TCPPing` ×4), so one patrol at intensity 4 issues the same order of probes that
+a single old-style refresh did end to end. Past that a patrol stops being a
+maintenance pass and becomes a continuous crawl of the address space.
+
+## Consequences
+
+- A patrol at intensity 1 is several thousand probes, so its interval is the
+  cadence of a full pass (default 30 minutes), not a liveness check. Raising the
+  intensity without raising the interval turns the relay into a crawler.
+- Members are re-measured on every patrol regardless of intensity, so
+  `0.5` does not mean "half the scores are current" — it means "half the
+  exploration".
+- Patrol holds a lock that **recruit waits on**: both are bulk measurements over
+  the same links, and a speed probe saturates the link, so concurrent runs
+  measure each other. Scan is deliberately not serialised — it runs hourly and
+  queueing it would delay discovery for no gain.
+- This supersedes ADR-0005's "patrol is exhaustive" only for exploration; the
+  member pass is still complete.

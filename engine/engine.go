@@ -28,12 +28,13 @@ import (
 	"github.com/geektr-cloud/go-cloudflare-fastest-transport/pool"
 )
 
-// MaxPatrolIntensity caps how many times a patrol re-measures each pool member.
+// MaxPatrolIntensity caps how far a patrol may scale past the pre-rewrite
+// candidate volume.
 //
-// Cost is linear in the intensity while the reduction in measurement noise is
-// not: four samples already average out most of the jitter a network path
-// shows, and beyond that a patrol spends real bandwidth to refine a number that
-// only needs to be roughly right.
+// The old Refresh probed every candidate four times (TCPPing x4), so one patrol
+// at intensity 4 issues the same order of probes that a single old-style
+// refresh did end to end. Beyond that a patrol stops being a maintenance pass
+// and becomes a continuous crawl of the address space.
 const MaxPatrolIntensity = 4.0
 
 // Errors returned by Engine.
@@ -91,10 +92,13 @@ type Config struct {
 	RecruitSamples  int
 	RecruitInterval time.Duration
 
-	// PatrolIntensity scales how much a patrol measures. 1 re-measures every
-	// pool member once; 0.5 measures half of them; above 1 each member is
-	// measured repeatedly and the results averaged, which reduces noise at a
-	// linear cost. Clamped to MaxPatrolIntensity.
+	// PatrolIntensity scales how much a patrol explores, measured against the
+	// pre-rewrite pool manager: 1 samples as many candidates as its Refresh
+	// did (one IP per /24 across the published ranges, ~8.3k), 0.5 samples
+	// half, above 1 proportionally more. Clamped to MaxPatrolIntensity.
+	//
+	// Membership re-measurement is not scaled: it is bounded by the pool's
+	// capacity and is what keeps the scores honest.
 	PatrolIntensity float64
 
 	// SnapshotPath is where to persist the candidate snapshot. Empty disables
@@ -147,7 +151,9 @@ func (c *Config) applyDefaults() {
 		c.ScanInterval = time.Hour
 	}
 	if c.PatrolLatencyInterval <= 0 {
-		c.PatrolLatencyInterval = 5 * time.Minute
+		// A patrol explores as well as re-measures, so this is the cadence of a
+		// full pass — the old manager's Refresh, not a liveness check.
+		c.PatrolLatencyInterval = 30 * time.Minute
 	}
 	if c.PatrolSpeedInterval <= 0 {
 		c.PatrolSpeedInterval = 30 * time.Minute
@@ -323,60 +329,45 @@ func (e *Engine) Patrol(ctx context.Context) {
 
 	e.patrolLatency(ctx)
 	e.patrolSpeed(ctx)
+	e.explore(ctx)
 	e.pruneTransports()
 }
 
-func (e *Engine) patrolLatency(ctx context.Context) {
-	snapshot := e.latency.All()
-	plan := e.patrolPlan(len(snapshot))
-
-	acc := newAccumulator()
-	for _, idx := range plan {
-		if ctx.Err() != nil || !e.networkUp() {
-			break
-		}
-		entry := snapshot[idx]
-		d, ok := e.prober.Latency(ctx, entry.IP, e.cfg.LatencyProbeTimeout)
-		if !ok {
-			continue
-		}
-		acc.add(entry, latencyScore(d))
+// explore samples candidates from the address pools and keeps what measures
+// well.
+//
+// This is the half of a patrol that finds *new* addresses; patrolLatency and
+// patrolSpeed only keep the current members honest. The volume is governed by
+// PatrolIntensity, whose reference point is the pre-rewrite pool manager's
+// candidate count (see legacyCandidateCount).
+func (e *Engine) explore(ctx context.Context) {
+	n := e.exploreSampleCount()
+	if n <= 0 {
+		return
 	}
 
-	for _, m := range acc.measurements() {
-		e.recordLatency(m)
+	results := e.probeLatency(ctx, sampleCandidates(n), 0)
+	if len(results) == 0 {
+		return
+	}
+
+	for _, r := range results {
+		e.recordLatency(r)
+	}
+
+	// Speed-probe a bounded slice of the newcomers, the way the old manager
+	// HTTP-pinged the top 5x its pool size rather than everything.
+	budget := 5 * e.cfg.TopN
+	for _, r := range topByScore(results, budget) {
+		if ctx.Err() != nil || !e.networkUp() {
+			return
+		}
+		e.measureSpeed(ctx, r.poolID, r.ip)
 	}
 }
 
-func (e *Engine) patrolSpeed(ctx context.Context) {
-	snapshot := e.speed.All()
-	plan := e.patrolPlan(len(snapshot))
-
-	acc := newAccumulator()
-	for _, idx := range plan {
-		if ctx.Err() != nil || !e.networkUp() {
-			break
-		}
-		entry := snapshot[idx]
-		speed, ok := e.prober.Speed(ctx, entry.IP, e.cfg.SpeedProbeDuration)
-		if !ok || !e.networkUp() {
-			continue
-		}
-		acc.add(entry, speed)
-	}
-
-	for _, m := range acc.measurements() {
-		e.speed.Push(pool.ScoredIP{PoolID: m.poolID, IP: m.ip, Score: m.score})
-	}
-}
-
-// patrolPlan returns which pool members to probe, as indices into snapshot,
-// with repetition when intensity exceeds 1.
-func (e *Engine) patrolPlan(n int) []int {
-	if n == 0 {
-		return nil
-	}
-
+// exploreSampleCount translates PatrolIntensity into a probe count.
+func (e *Engine) exploreSampleCount() int {
 	intensity := e.cfg.PatrolIntensity
 	if intensity <= 0 {
 		intensity = 1
@@ -385,67 +376,33 @@ func (e *Engine) patrolPlan(n int) []int {
 		intensity = MaxPatrolIntensity
 	}
 
-	count := int(math.Round(float64(n) * intensity))
-	if count < 1 {
-		count = 1
+	n := int(math.Round(float64(legacyCandidateCount()) * intensity))
+	if n < 1 {
+		n = 1
 	}
-
-	all := make([]int, n)
-	for i := range all {
-		all[i] = i
-	}
-
-	if intensity < 1 {
-		// Partial patrol: a random subset, so every member gets its turn
-		// eventually instead of the same low index always being re-measured.
-		rand.Shuffle(n, func(i, j int) { all[i], all[j] = all[j], all[i] })
-		return all[:count]
-	}
-
-	// Full or repeated patrol: cycle through members, averaging repeats.
-	plan := make([]int, 0, count)
-	for len(plan) < count {
-		cycle := make([]int, n)
-		copy(cycle, all)
-		rand.Shuffle(n, func(i, j int) { cycle[i], cycle[j] = cycle[j], cycle[i] })
-		plan = append(plan, cycle...)
-	}
-	return plan[:count]
+	return n
 }
 
-// accumulator averages repeated measurements of the same member.
-type accumulator struct {
-	order []pool.ScoredIP
-	sum   map[pool.ScoredIP]float64
-	n     map[pool.ScoredIP]int
-}
-
-func newAccumulator() *accumulator {
-	return &accumulator{
-		sum: make(map[pool.ScoredIP]float64),
-		n:   make(map[pool.ScoredIP]int),
+func (e *Engine) patrolLatency(ctx context.Context) {
+	for _, entry := range e.latency.All() {
+		if ctx.Err() != nil || !e.networkUp() {
+			return
+		}
+		d, ok := e.prober.Latency(ctx, entry.IP, e.cfg.LatencyProbeTimeout)
+		if !ok {
+			continue
+		}
+		e.recordLatency(measurement{poolID: entry.PoolID, ip: entry.IP, score: latencyScore(d)})
 	}
 }
 
-func (a *accumulator) add(entry pool.ScoredIP, score float64) {
-	key := pool.ScoredIP{PoolID: entry.PoolID, IP: entry.IP}
-	if a.n[key] == 0 {
-		a.order = append(a.order, key)
+func (e *Engine) patrolSpeed(ctx context.Context) {
+	for _, entry := range e.speed.All() {
+		if ctx.Err() != nil || !e.networkUp() {
+			return
+		}
+		e.measureSpeed(ctx, entry.PoolID, entry.IP)
 	}
-	a.sum[key] += score
-	a.n[key]++
-}
-
-func (a *accumulator) measurements() []measurement {
-	out := make([]measurement, 0, len(a.order))
-	for _, key := range a.order {
-		out = append(out, measurement{
-			poolID: key.PoolID,
-			ip:     key.IP,
-			score:  a.sum[key] / float64(a.n[key]),
-		})
-	}
-	return out
 }
 
 // --- measurement plumbing ---
@@ -671,4 +628,75 @@ func topByScore(ms []measurement, n int) []measurement {
 // Describe renders both pools for diagnostics.
 func (e *Engine) Describe() string {
 	return fmt.Sprintf("latency=%d speed=%d", e.latency.Len(), e.speed.Len())
+}
+
+// legacyCandidateCount is the number of candidates the pre-rewrite pool manager
+// generated in one Refresh: one random IP per /24 across every published range.
+//
+// It is computed from the range list rather than hardcoded so the baseline stays
+// true when Cloudflare adds or retires prefixes — the number is "one per /24",
+// not a magic total.
+func legacyCandidateCount() int {
+	total := 0
+	for _, ap := range pool.AddressPools() {
+		ones, bits := ap.CIDR.Mask.Size()
+		if bits-ones < 8 {
+			total++
+			continue
+		}
+		total += 1 << (24 - ones)
+	}
+	if total == 0 {
+		return 1
+	}
+	return total
+}
+
+// sampleCandidates draws n IPs at random from the address pools, weighted by
+// size so a /12 contributes proportionally more than a /22.
+//
+// Sampling uniformly across all published addresses is equivalent to the old
+// manager's "one IP per /24" when the sample is a fraction of the space, and it
+// spreads a long patrol over every prefix instead of favouring the order the
+// ranges happen to be listed in.
+func sampleCandidates(n int) []target {
+	pools := pool.AddressPools()
+	if len(pools) == 0 || n <= 0 {
+		return nil
+	}
+
+	weights := make([]int, len(pools))
+	total := 0
+	for i, ap := range pools {
+		ones, bits := ap.CIDR.Mask.Size()
+		w := 1
+		if bits-ones >= 8 {
+			w = 1 << (24 - ones)
+		}
+		weights[i] = w
+		total += w
+	}
+
+	out := make([]target, 0, n)
+	for len(out) < n {
+		idx := weightedPick(weights, total)
+		ap := pools[idx]
+		ip, ok := pool.SampleFromCIDR(ap.CIDR)
+		if !ok {
+			continue
+		}
+		out = append(out, target{poolID: ap.ID, ip: ip})
+	}
+	return out
+}
+
+func weightedPick(weights []int, total int) int {
+	r := rand.IntN(total)
+	for i, w := range weights {
+		if r < w {
+			return i
+		}
+		r -= w
+	}
+	return len(weights) - 1
 }

@@ -145,3 +145,45 @@ func BenchmarkSampleFromCIDR(b *testing.B) {
 		SampleFromCIDR(ipnet)
 	}
 }
+
+func TestPoolIDForIP(t *testing.T) {
+	// An address inside a published range maps to that range.
+	if got, want := PoolIDForIP("104.16.0.1"), PoolIDFromCIDR(mustCIDR(t, "104.16.0.0/13")); got != want {
+		t.Errorf("PoolIDForIP(104.16.0.1) = %d, want %d", got, want)
+	}
+	if got, want := PoolIDForIP("104.24.0.1"), PoolIDFromCIDR(mustCIDR(t, "104.24.0.0/14")); got != want {
+		t.Errorf("PoolIDForIP(104.24.0.1) = %d, want %d", got, want)
+	}
+
+	// Outside every published range: the address is its own pool.
+	if got, want := PoolIDForIP("192.0.2.7"), ipToID("192.0.2.7"); got != want {
+		t.Errorf("PoolIDForIP(192.0.2.7) = %d, want its own id %d", got, want)
+	}
+
+	// Garbage cannot produce a pool at all.
+	if got := PoolIDForIP("not-an-ip"); got != 0 {
+		t.Errorf("PoolIDForIP(garbage) = %d, want 0", got)
+	}
+}
+
+// The published ranges must not overlap, or an address could be attributed to a
+// pool it was not sampled from.
+func TestPublishedRangesDoNotOverlap(t *testing.T) {
+	pools := AddressPools()
+	for i := 0; i < len(pools); i++ {
+		for j := i + 1; j < len(pools); j++ {
+			if pools[i].CIDR.Contains(pools[j].CIDR.IP) || pools[j].CIDR.Contains(pools[i].CIDR.IP) {
+				t.Errorf("%s and %s overlap", pools[i].CIDR, pools[j].CIDR)
+			}
+		}
+	}
+}
+
+func mustCIDR(t *testing.T, cidr string) *net.IPNet {
+	t.Helper()
+	_, ipnet, err := net.ParseCIDR(cidr)
+	if err != nil {
+		t.Fatalf("%s: %v", cidr, err)
+	}
+	return ipnet
+}

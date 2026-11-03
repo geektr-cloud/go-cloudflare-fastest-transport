@@ -55,15 +55,14 @@ pool. A scan is how IPs enter the system.
 _Avoid_: crawl, sweep, discover
 
 **Patrol**:
-Re-probing members of a transport pool to refresh their scores. Patrol is bulk
-and is serialised against recruit; how many members it covers is set by its
-intensity.
+The periodic full pass: re-measure every member of both transport pools, and
+explore the address pools for new candidates. It is serialised against recruit.
 _Avoid_: refresh, recheck, monitor
 
 **Patrol intensity**:
-How much a patrol measures, as a multiple of one probe per member. Below 1 it
-covers a random subset (sampled at random, so members take turns); above 1 it
-averages repeated samples of each member. Capped at 4.
+How much a patrol explores, relative to the number of candidates the pre-rewrite
+pool manager generated (one per `/24`, ≈6k). `1` is that volume, `0.5` is half,
+above `1` proportionally more, capped at 4. It does not scale the member pass.
 _Avoid_: effort, level, rate
 
 **Recruit**:
