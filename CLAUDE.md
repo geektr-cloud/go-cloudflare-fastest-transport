@@ -15,18 +15,33 @@ go vet ./...            # lint
 
 ## Architecture
 
+**v0.2 (implemented):**
+
 - `cfnode.go` — `CfNode` type with `TCPPing`, `HTTPPing`, `SpeedTest` methods
 - `iprange.go` — Cloudflare IPv4 CIDR ranges, candidate IP generation
-- `cfnodeset.go` — `CfNodeSet` managing node discovery (`Refresh`) and selection (`Filter`)
-- `transport.go` — `http.RoundTripper` implementation with roundrobin + failover
+- `pool.go` / `poolmanager.go` — immutable pool snapshots, CAS updates, `Refresh`
+- `transport.go` — `http.RoundTripper` implementation with round-robin + failover
+
+**v0.3 (in progress):** see [docs/design.md](docs/design.md). Vocabulary is
+fixed in [CONTEXT.md](CONTEXT.md); load-bearing decisions are
+[ADRs](docs/adr/). Read those before touching the pool/transport layer — several
+v0.2 behaviours (atomic `Refresh`, consecutive-failure banning, final
+`rand.Shuffle`) are deliberately being removed, and "fixing" them back in would
+undo the redesign.
+
+- `pool/` — `ScoredIP` store: capacity, `MaxPerPool`, `MinimumScore`, penalty.
+  Plus `AddressPools()` and `SampleFromCIDR()`. Pure data — no I/O, no
+  goroutines, no clocks. There is no "unmeasured" state: entries are probed
+  before admission (ADR-0007).
 
 ## Key Design Decisions
 
 - HTTP ping uses `https://cloudflare.com/cdn-cgi/trace` (works on all CF edge IPs)
 - Speed test uses `https://speed.cloudflare.com/__down?bytes=10000000` (works on a subset of IPs, failures handled gracefully)
 - Transport tests use `https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.min.js` (CF-fronted, broad anycast coverage)
-- Ban duration: 1 hour. Consecutive failure threshold: 3.
-- Refresh generates ~6000 candidate IPs from CF CIDR ranges, TCP pings all, HTTP pings top 5N, returns topN.
+- Ban duration: 1 hour. Consecutive failure threshold: 3. *(v0.2 only — replaced by
+  score penalty, ADR-0003)*
+- Refresh generates ~6000 candidate IPs from CF CIDR ranges, TCP pings all, HTTP pings top 5N, returns topN. *(v0.2 only — replaced by scan/patrol/recruit, ADR-0005)*
 
 ## Conventions
 
