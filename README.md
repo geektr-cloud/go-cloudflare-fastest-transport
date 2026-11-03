@@ -15,7 +15,7 @@ with vocabulary in [CONTEXT.md](CONTEXT.md) and decisions in
 | Package | State |
 |---|---|
 | `pool/` | implemented — `ScoredIP` store, CF address pools, CIDR sampling |
-| `netgate/` | not started — reachability gate (ADR-0002) |
+| `netgate/` | implemented — reachability gate (ADR-0002) |
 | `probe/` | not started — latency/speed probes |
 | `engine/` | not started — scan / patrol / recruit scheduling |
 

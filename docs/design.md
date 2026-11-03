@@ -45,8 +45,12 @@ func (*Pool) Penalize(poolID PoolID, ip string, factor float64)
 
 ```go
 // cft/netgate — one goroutine, one atomic bool
-type Gate struct{}
-func (g *Gate) Open() bool
+type Gate struct{ /* closed until a check succeeds */ }
+func New(cfg Config) *Gate
+func (*Gate) Open() bool                         // consult before probing and before recording
+func (*Gate) Probe(ctx) bool                     // one check, updates the verdict
+func (*Gate) Run(ctx)                            // loop: probe, then every Interval
+func (*Gate) WaitOpen(ctx, poll) bool            // initialization uses this
 ```
 
 ```go
@@ -84,8 +88,13 @@ measured-but-unknown.
 
 ## Status
 
-Implemented so far: [`pool/`](../pool/) — the `ScoredIP` store, CF address
-pools, and CIDR sampling, with no I/O. Everything below is still design.
+Implemented so far:
+
+- [`pool/`](../pool/) — the `ScoredIP` store, CF address pools, CIDR sampling.
+  Pure data: no I/O, no goroutines, no clocks.
+- [`netgate/`](../netgate/) — the reachability gate. Gates measurement only.
+
+Everything below is still design.
 
 ### Scan
 

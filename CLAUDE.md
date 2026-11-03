@@ -33,6 +33,8 @@ undo the redesign.
   Plus `AddressPools()` and `SampleFromCIDR()`. Pure data — no I/O, no
   goroutines, no clocks. There is no "unmeasured" state: entries are probed
   before admission (ADR-0007).
+- `netgate/` — one verdict, "is this host's network up". Gates measurement
+  only, never traffic (ADR-0002). Closed while callers must discard results.
 
 ## Key Design Decisions
 
