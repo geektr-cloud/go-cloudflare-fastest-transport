@@ -43,9 +43,10 @@ undo the redesign.
   measurement is gate-checked twice: before probing and before recording.
   Patrol intensity bounds a *scan*'s candidate count (ceiling, not quota — a scan
   stops once the pool is stocked, ADR-0009) and patrol holds a lock that recruit
-  waits on. `DisableSpeedPool` stops all speed measurement when nothing routes
-  through that pool (ADR-0012) — speed probes are ~1000x the bytes of a latency
-  probe, and were 95% of the probe budget. A transport with no member routes by DNS rather than failing the
+  waits on. Both pools are always maintained, even though traffic currently
+  routes through the latency pool only: speed probes cost ~1000x the bytes of a
+  latency probe, but a pool cannot be switched to on the first request that needs
+  it (ADR-0012). A transport with no member routes by DNS rather than failing the
   request (ADR-0011). Candidate snapshots persist the pools' TopN hourly and on
   `Close()` (ADR-0008).
 

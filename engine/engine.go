@@ -78,16 +78,6 @@ type Config struct {
 	// TopN is how many of the best-scoring IPs each transport selects from.
 	TopN int
 
-	// DisableSpeedPool stops all speed measurement.
-	//
-	// A consumer that serves only latency-bound traffic (manifests, metadata)
-	// never selects from the speed pool, and a speed probe is orders of
-	// magnitude more expensive than a latency probe: it reads for a whole
-	// second-scale window rather than to the first byte. Measuring a pool
-	// nothing selects from is pure cost, and on a metered or congested uplink it
-	// is the dominant one.
-	DisableSpeedPool bool
-
 	// LatencyProbeTimeout bounds one latency probe.
 	LatencyProbeTimeout time.Duration
 
@@ -158,9 +148,7 @@ func (c *Config) applyDefaults() {
 	if c.Latency.MaxPerPool == 0 {
 		c.Latency.MaxPerPool = 4
 	}
-	if c.DisableSpeedPool {
-		c.Speed.Capacity = 0
-	} else if c.Speed.Capacity == 0 {
+	if c.Speed.Capacity == 0 {
 		c.Speed.Capacity = 8
 	}
 	if c.Speed.MinimumScore == 0 {
@@ -320,7 +308,7 @@ func (e *Engine) Initialize(ctx context.Context) error {
 
 	// Bootstrap the speed pool from the best latency performers, measured now.
 	for _, r := range topByScore(chosen, e.cfg.SpeedSeedCount) {
-		if !e.networkUp() || e.cfg.DisableSpeedPool {
+		if !e.networkUp() {
 			break
 		}
 		e.measureSpeed(ctx, r.poolID, r.ip)
@@ -363,7 +351,7 @@ func (e *Engine) scanCandidates(ctx context.Context, targets []target, earlyStop
 	// the top of its latency results rather than everything. Serial on purpose:
 	// speed probes saturate the link, so concurrent ones measure each other.
 	for _, r := range topByScore(results, 5*e.cfg.SpeedSeedCount) {
-		if ctx.Err() != nil || !e.networkUp() || e.cfg.DisableSpeedPool {
+		if ctx.Err() != nil || !e.networkUp() {
 			break
 		}
 		e.measureSpeed(ctx, r.poolID, r.ip)
@@ -489,14 +477,7 @@ func (e *Engine) recordLatency(m measurement) bool {
 }
 
 // measureSpeed probes one IP and admits the result. Reports whether it landed.
-//
-// The disabled check lives here as well as at the call sites: this is the one
-// place every speed probe passes through, so a new caller cannot reintroduce the
-// cost by forgetting it.
 func (e *Engine) measureSpeed(ctx context.Context, id pool.PoolID, ip string) bool {
-	if e.cfg.DisableSpeedPool {
-		return false
-	}
 	speed, ok := e.prober.Speed(ctx, ip, e.cfg.SpeedProbeDuration)
 	if !ok || !e.networkUp() {
 		return false
@@ -688,13 +669,7 @@ func topByScore(ms []measurement, n int) []measurement {
 
 // Describe renders both pools for diagnostics.
 func (e *Engine) Describe() string {
-	speed := fmt.Sprintf("%d", e.speed.Len())
-	if e.cfg.DisableSpeedPool {
-		// Said out loud so "speed=0" is never mistaken for a pool that failed to
-		// fill: one is a diagnostic, the other is a decision.
-		speed = "off"
-	}
-	return fmt.Sprintf("latency=%d speed=%s", e.latency.Len(), speed)
+	return fmt.Sprintf("latency=%d speed=%d", e.latency.Len(), e.speed.Len())
 }
 
 // legacyCandidateCount is the number of candidates the pre-rewrite pool manager
