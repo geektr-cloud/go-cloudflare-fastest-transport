@@ -124,7 +124,7 @@ func TestRepeatedFailuresReachTheFloor(t *testing.T) {
 	f := newFake()
 	e, _ := New(Config{
 		Penalty: 0.5,
-		Latency: pool.Config{Capacity: 4, MinimumScore: 300, MaxPerPool: 4},
+		Latency: pool.Config{Capacity: 4, MinimumScore: 300},
 	}, f, nil)
 	e.latency.Push(scored(1, "127.0.0.1", 300))
 

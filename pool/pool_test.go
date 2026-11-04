@@ -137,31 +137,6 @@ func TestCapacityEvictsLowest(t *testing.T) {
 	}
 }
 
-func TestMaxPerPoolLimit(t *testing.T) {
-	p := New(Config{Capacity: 10, MaxPerPool: 2})
-
-	mustPush(t, p, 1, "a", 900)
-	mustPush(t, p, 1, "b", 800)
-
-	// Third entry from the same address pool, worse than the worst held
-	// member: rejected.
-	if p.Push(ScoredIP{PoolID: 1, IP: "c", Score: 700}) {
-		t.Fatal("MaxPerPool did not reject a worse third entry")
-	}
-
-	// A better one displaces the worst member of that address pool.
-	mustPush(t, p, 1, "d", 850)
-	if _, ok := p.Get(1, "b"); ok {
-		t.Fatal("worst member of saturated address pool was not displaced")
-	}
-
-	// Other address pools are unaffected.
-	mustPush(t, p, 2, "e", 100)
-	if p.Len() != 3 {
-		t.Fatalf("Len = %d, want 3", p.Len())
-	}
-}
-
 func TestPenalizeMultipliesScore(t *testing.T) {
 	p := New(Config{Capacity: 5})
 	mustPush(t, p, 1, "1.1.1.1", 800)

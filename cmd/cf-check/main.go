@@ -35,7 +35,7 @@ func main() {
 		topN       = flag.Int("top", 3, "how many of the best IPs a transport selects from")
 		seed       = flag.Int("seed", 10, "latency results initialization gathers before it stops")
 		speedSeed  = flag.Int("speed-seed", 3, "bootstrap IPs to speed-probe during initialization")
-		scan       = flag.Int("scan", 0, "candidate budget for one scan after initializing")
+		sweepOne   = flag.Bool("sweep", false, "run one sweep after initializing")
 		timeout    = flag.Duration("timeout", 60*time.Second, "overall deadline")
 		asJSON     = flag.Bool("json", false, "emit JSON instead of a table")
 	)
@@ -46,13 +46,13 @@ func main() {
 	ctx, cancelTimeout := context.WithTimeout(ctx, *timeout)
 	defer cancelTimeout()
 
-	if err := run(ctx, *latencyURL, *speedURL, *topN, *seed, *speedSeed, *scan, *asJSON); err != nil {
+	if err := run(ctx, *latencyURL, *speedURL, *topN, *seed, *speedSeed, *sweepOne, *asJSON); err != nil {
 		fmt.Fprintf(os.Stderr, "cf-check: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, latencyURL, speedURL string, topN, seed, speedSeed, scan int, asJSON bool) error {
+func run(ctx context.Context, latencyURL, speedURL string, topN, seed, speedSeed int, sweep, asJSON bool) error {
 	pr, err := probe.New(probe.Config{LatencyURL: latencyURL, SpeedURL: speedURL})
 	if err != nil {
 		return err
@@ -77,8 +77,8 @@ func run(ctx context.Context, latencyURL, speedURL string, topN, seed, speedSeed
 	}
 	elapsed := time.Since(start)
 
-	if scan > 0 {
-		eng.Scan(ctx, scan)
+	if sweep {
+		eng.Sweep(ctx)
 	}
 
 	return report(eng, gate, elapsed, asJSON)

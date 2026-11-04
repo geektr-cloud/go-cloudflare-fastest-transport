@@ -41,13 +41,12 @@ undo the redesign.
   bytes/sec). Forces the dial target while keeping the URL's host for SNI and
   the Host header.
 - `engine/` — wires the three together: `Initialize` (blocks), `Start` (one
-  scan, then scan/patrol/recruit on timers — explore before maintaining,
-  ADR-0014), `LatencyTransport()` / `SpeedTransport()`. Every
+  patience-bounded `Sweep`, then one probe per `Interval`; patrols preempt both
+  — ADR-0018), `LatencyTransport()` / `SpeedTransport()`. Every
   measurement is gate-checked twice: before probing and before recording.
-  Patrol intensity sets a *scan*'s candidate count, and a scan spends all of it —
-  a full pool still has a worst member worth replacing (ADR-0015, which supersedes
-  ADR-0009's early stop) and patrol holds a lock that recruit
-  waits on. Both pools are always maintained, even though traffic currently
+  `Intensity` is patience as a fraction of one full cycle, not a budget
+  (ADR-0018 supersedes 0009 and 0015), and patrols preempt the sweep through a
+  reader/writer gate. Both pools are always maintained, even though traffic currently
   routes through the latency pool only: speed probes cost ~1000x the bytes of a
   latency probe, but a pool cannot be switched to on the first request that needs
   it (ADR-0012). A transport with no member routes by DNS rather than failing the

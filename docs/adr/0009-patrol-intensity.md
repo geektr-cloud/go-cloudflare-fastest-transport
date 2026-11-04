@@ -1,5 +1,11 @@
 # Patrol intensity sets the scan's candidate budget
 
+> **Superseded by [ADR-0018](0018-one-sweep-one-interval.md).** This entry
+> describes the budget model that came before the sweep/patience model. It is
+> kept because the anchoring idea — measure the knob against something an
+> operator already knows — survived into `Intensity`.
+
+
 > **Superseded in part by [ADR-0015](0015-a-scan-spends-its-budget.md).** The
 > budget still anchors to the pre-rewrite candidate count, but the early stop
 > described below ("a ceiling, not a quota") was removed: a scan now spends its

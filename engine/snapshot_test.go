@@ -3,10 +3,10 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
@@ -203,140 +203,65 @@ func TestCloseWritesSnapshot(t *testing.T) {
 	}
 }
 
-// --- patrol intensity ---
+// --- patience ---
 
-func TestScanBudget(t *testing.T) {
-	baseline := legacyCandidateCount()
-	if baseline < 1000 {
-		t.Fatalf("legacy candidate count collapsed to %d; the baseline is meant to be one per /24", baseline)
+// Patience scales with the block list, so the same intensity means "a large
+// slice of the space" on Cloudflare and "a few addresses" on a short list.
+func TestPatienceScalesWithTheBlockList(t *testing.T) {
+	e, _ := New(Config{Intensity: 0.13, Seed: 3}, newFake(), nil)
+
+	want := int(math.Round(float64(e.traversal.Blocks()) * 0.13))
+	if got := e.patience(); got != want {
+		t.Fatalf("patience = %d, want %d for %d blocks", got, want, e.traversal.Blocks())
 	}
 
-	cases := []struct {
-		intensity float64
-		want      int
-	}{
-		{1, baseline},
-		{0.5, baseline / 2},
-		{0.1, int(math.Round(float64(baseline) * 0.1))},
-		{2, baseline * 2},
-		{4, baseline * 4},
-		{1000, baseline * 4}, // clamped
-	}
-
-	for _, c := range cases {
-		e, _ := New(Config{PatrolIntensity: c.intensity}, newFake(), nil)
-		if got := e.scanBudget(); got != c.want {
-			t.Errorf("intensity %v → %d samples, want %d", c.intensity, got, c.want)
-		}
+	short, _ := New(Config{Intensity: 0.13, Seed: 3}, newFake(), nil)
+	short.traversal = pool.NewTraversalFromBlocks([]uint32{0x0a000000, 0x0a000100, 0x0a000200}, 1)
+	if got := short.patience(); got != 1 {
+		t.Fatalf("patience on a 3-block list = %d, want 1", got)
 	}
 }
 
-func TestPatrolIntensityClamped(t *testing.T) {
-	e, _ := New(Config{PatrolIntensity: 1000}, newFake(), nil)
-	if got := e.Config().PatrolIntensity; got != MaxPatrolIntensity {
-		t.Fatalf("intensity = %v, want clamp to %v", got, MaxPatrolIntensity)
-	}
-}
-
-// The baseline is derived from the range list, so it tracks prefixes appearing
-// or disappearing rather than being a number nobody can explain.
-func TestLegacyCandidateCountMatchesPer24Blocks(t *testing.T) {
-	want := 0
-	for _, ap := range pool.AddressPools() {
-		ones, bits := ap.CIDR.Mask.Size()
-		if bits-ones < 8 {
-			want++
-			continue
-		}
-		want += 1 << (24 - ones)
-	}
-	if got := legacyCandidateCount(); got != want {
-		t.Fatalf("legacyCandidateCount = %d, want %d", got, want)
-	}
-}
-
-func TestSampleCandidatesSpread(t *testing.T) {
-	samples := sampleCandidates(500)
-	if len(samples) != 500 {
-		t.Fatalf("got %d samples", len(samples))
-	}
-
-	// Every sample must belong to a published range and carry that range's ID.
-	for _, s := range samples {
-		if pool.PoolIDForIP(s.ip) != s.poolID {
-			t.Fatalf("%s attributed to pool %d, want %d", s.ip, s.poolID, pool.PoolIDForIP(s.ip))
-		}
-	}
-
-	// Not all from one range: sampling is weighted, not exclusive.
-	pools := map[pool.PoolID]bool{}
-	for _, s := range samples {
-		pools[s.poolID] = true
-	}
-	if len(pools) < 3 {
-		t.Fatalf("samples came from only %d ranges", len(pools))
-	}
-}
-
-// Discovery belongs to Scan: a patrol only re-measures what is already held, so
-// it must never silently change the pool's membership.
-func TestScanFindsNewCandidatesAndPatrolDoesNot(t *testing.T) {
-	f := newFake()
-	f.setAll(30*time.Millisecond, 1<<20)
-
-	e, _ := New(Config{SeedCount: 1, SpeedSeedCount: 1, PatrolIntensity: 0.01}, f, nil)
-	if err := e.Initialize(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-
-	before := e.latency.Len()
-	e.Patrol(context.Background())
-	if e.latency.Len() != before {
-		t.Fatalf("patrol changed membership: %d → %d", before, e.latency.Len())
-	}
-
-	if e.Scan(context.Background(), e.scanBudget()) == 0 {
-		t.Fatal("scan admitted nothing")
-	}
-	if e.latency.Len() <= before {
-		t.Fatalf("scan added nothing: %d → %d", before, e.latency.Len())
+func TestIntensityDefault(t *testing.T) {
+	e, _ := New(Config{}, newFake(), nil)
+	if got := e.Config().Intensity; got != 0.13 {
+		t.Fatalf("default intensity = %v, want 0.13", got)
 	}
 }
 
 // A full pool is not a reason to stop: it still has a worst member, and only a
-// fresh measurement can replace it. The budget is what bounds the sweep.
-func TestScanSpendsItsBudgetEvenWhenThePoolIsFull(t *testing.T) {
+// fresh measurement can replace it. Patience is what bounds the sweep, not the
+// fill level.
+func TestSweepKeepsGoingWhenThePoolIsFull(t *testing.T) {
 	f := newFake()
 	f.setAll(30*time.Millisecond, 1<<20)
 
-	e, _ := New(Config{SeedCount: 4, Latency: pool.Config{Capacity: 4, MaxPerPool: 4}}, f, nil)
+	e, _ := New(Config{
+		SeedCount: 4,
+		Latency:   pool.Config{Capacity: 4},
+		Intensity: 0.02,
+		Seed:      11,
+	}, f, nil)
 	if err := e.Initialize(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	// Fill it.
-	e.Scan(context.Background(), 200)
+
+	// Fill it with unbeatable entries: every later probe is a non-improvement,
+	// so the sweep must still run its full patience rather than stopping at 4.
+	for i := 0; i < 4; i++ {
+		e.latency.Push(pool.ScoredIP{PoolID: pool.PoolID(0x0a000000 + i<<8), IP: fmt.Sprintf("10.0.%d.2", i), Score: 1e6})
+	}
 	if e.latency.Len() != 4 {
 		t.Fatalf("pool is not full: %d", e.latency.Len())
 	}
 
 	f.latencyCall.Store(0)
-	e.Scan(context.Background(), 120)
-	if got := f.latencyCall.Load(); got != 120 {
-		t.Fatalf("probed %d of a 120 budget with a full pool: the sweep stopped at the fill level", got)
-	}
-}
+	e.Sweep(context.Background())
 
-// A run of alive-but-slow candidates must not end the sweep early: the early
-// stop counts only results the pool would actually take.
-func TestScanEarlyStopIgnoresResultsBelowTheFloor(t *testing.T) {
-	f := newFake()
-	f.setAll(30*time.Second, 1<<20) // every candidate is below the floor
-
-	e, _ := New(Config{Latency: pool.Config{MinimumScore: 250}}, f, nil)
-	targets := sampleCandidates(200)
-	got, probed := e.probeLatency(context.Background(), targets, 1, e.Config().Latency.MinimumScore)
-	if len(got) != 200 || probed != 200 {
-		t.Fatalf("stopped after %d of 200 results: a below-floor result counts as a success", len(got))
+	want := e.patience()
+	got := int(f.latencyCall.Load())
+	if got < want {
+		t.Fatalf("sweep probed %d with a full pool and a patience of %d", got, want)
 	}
 }
 
@@ -346,7 +271,7 @@ func TestPatrolAlwaysRemeasuresMembers(t *testing.T) {
 	f := newFake()
 	f.setAll(20*time.Millisecond, 1<<20)
 
-	e, _ := New(Config{SeedCount: 4, SpeedSeedCount: 1, PatrolIntensity: 0.001}, f, nil)
+	e, _ := New(Config{SeedCount: 4, SpeedSeedCount: 1}, f, nil)
 	if err := e.Initialize(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -368,22 +293,20 @@ func TestPatrolAlwaysRemeasuresMembers(t *testing.T) {
 
 // --- patrol blocks recruit ---
 
-// A patrol is a bulk pass over every member; a recruit running alongside it
-// would compete for the link and make both numbers wrong.
+// A patrol holds every probe slot for its whole pass, so a recruit waits.
 func TestPatrolBlocksRecruit(t *testing.T) {
-	e, _ := New(Config{SeedCount: 1, SpeedSeedCount: 1}, newFake(), nil)
-	e.latency.Push(scored(1, "10.0.0.1", 900))
+	f := newFake()
+	f.setAll(10*time.Millisecond, 1<<20)
 
-	// Simulate a patrol in progress by holding its lock.
-	e.patrolMu.Lock()
-	locked := make(chan struct{})
-	release := make(chan struct{})
-	go func() {
-		close(locked)
-		<-release
-		e.patrolMu.Unlock()
-	}()
-	<-locked
+	e, _ := New(Config{SeedCount: 1, SpeedSeedCount: 1, LatencyConcurrency: 4}, f, nil)
+	if err := e.Initialize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drain the gate as a patrol would.
+	if !e.probes.beginPatrol(context.Background()) {
+		t.Fatal("could not take the gate")
+	}
 
 	recruited := make(chan struct{})
 	go func() {
@@ -393,35 +316,15 @@ func TestPatrolBlocksRecruit(t *testing.T) {
 
 	select {
 	case <-recruited:
-		t.Fatal("recruit ran while a patrol held the lock")
+		t.Fatal("recruit ran while a patrol held every slot")
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	close(release)
+	e.probes.endPatrol()
 
 	select {
 	case <-recruited:
 	case <-time.After(2 * time.Second):
-		t.Fatal("recruit never ran after the patrol finished")
-	}
-}
-
-// A recruit that acquires the lock first is not starved by a patrol.
-func TestRecruitThenPatrolSerialise(t *testing.T) {
-	e, _ := New(Config{SeedCount: 1, SpeedSeedCount: 1}, newFake(), nil)
-	e.latency.Push(scored(1, "10.0.0.1", 900))
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { defer wg.Done(); e.Recruit(context.Background()) }()
-	go func() { defer wg.Done(); e.Patrol(context.Background()) }()
-
-	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
-
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("patrol and recruit deadlocked")
+		t.Fatal("recruit never ran after the patrol released the gate")
 	}
 }

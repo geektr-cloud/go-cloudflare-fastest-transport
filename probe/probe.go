@@ -157,7 +157,6 @@ func (p *Prober) Speed(ctx context.Context, ip string, dur time.Duration) (float
 	}
 	defer client.CloseIdleConnections()
 
-	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, false
@@ -168,11 +167,26 @@ func (p *Prober) Speed(ctx context.Context, ip string, dur time.Duration) (float
 		return 0, false
 	}
 
+	// Sample (time, bytes-so-far) as the body arrives. The clock starts at the
+	// first body byte, so the TLS handshake and the server's think time — which
+	// the latency probe already measures — are not part of a throughput figure.
+	samples := make([]sample, 0, 64)
+	var (
+		read int64
+		t0   time.Time
+	)
 	buf := make([]byte, 32<<10)
-	var read int64
+
 	for {
 		n, err := resp.Body.Read(buf)
 		read += int64(n)
+		if n > 0 {
+			now := time.Now()
+			if t0.IsZero() {
+				t0 = now
+			}
+			samples = append(samples, sample{n: read, at: now.Sub(t0)})
+		}
 		if err != nil {
 			break
 		}
@@ -181,17 +195,81 @@ func (p *Prober) Speed(ctx context.Context, ip string, dur time.Duration) (float
 		}
 	}
 
-	elapsed := time.Since(start).Seconds()
-	if elapsed <= 0 {
+	if read == 0 {
+		// No bytes arrived: that is a failure to report, not a throughput of
+		// zero, so the caller does not record it as a real (and terrible) score.
 		return 0, false
 	}
 
-	// No bytes arrived: that is a failure to report, not a throughput of zero,
-	// so the caller does not record it as a real (and terrible) score.
-	if read == 0 {
-		return 0, false
+	// Close the trace with a zero-byte point at the end of the window. Without
+	// it a transfer that delivered everything and then stalled would look
+	// instantaneous: the stall is exactly the part the measurement must see.
+	samples = append(samples, sample{n: read, at: time.Since(t0)})
+
+	return trimmedRate(samples), true
+}
+
+// sample is one (time, cumulative bytes) point of a throughput measurement.
+type sample struct {
+	at time.Duration
+	n  int64
+}
+
+// trimFraction is how much of each end of a transfer is discarded before the
+// rate is computed. The first tenth is TCP slow start — the connection has not
+// reached its steady rate yet — and the last tenth is the tail, where a stalled
+// sender or a shrinking receive window distorts the number.
+const trimFraction = 10
+
+// trimmedRate is the throughput over the middle of the transfer.
+//
+// It falls back to the whole transfer when there is too little to trim: a body
+// that arrives in one read, or in a couple of milliseconds, has no meaningful
+// middle, and a rate computed from it would be noise.
+func trimmedRate(samples []sample) float64 {
+	if len(samples) < 2 {
+		return 0
 	}
-	return float64(read) / elapsed, true
+
+	start := samples[0].at
+	end := samples[len(samples)-1].at
+	span := end - start
+	if span <= 0 {
+		return 0
+	}
+
+	trim := span / trimFraction
+	lo, hi := start+trim, end-trim
+	if hi <= lo {
+		return float64(samples[len(samples)-1].n-samples[0].n) / span.Seconds()
+	}
+
+	bytes := bytesAt(samples, hi) - bytesAt(samples, lo)
+	seconds := (hi - lo).Seconds()
+	if seconds <= 0 {
+		return 0
+	}
+	return float64(bytes) / seconds
+}
+
+// bytesAt interpolates the byte count at time t.
+func bytesAt(samples []sample, t time.Duration) int64 {
+	if t <= samples[0].at {
+		return samples[0].n
+	}
+	for i := 1; i < len(samples); i++ {
+		if samples[i].at < t {
+			continue
+		}
+		prev := samples[i-1]
+		cur := samples[i]
+		if cur.at == prev.at {
+			return cur.n
+		}
+		frac := float64(t-prev.at) / float64(cur.at-prev.at)
+		return prev.n + int64(frac*float64(cur.n-prev.n))
+	}
+	return samples[len(samples)-1].n
 }
 
 // request builds a client whose every connection is forced to ip.

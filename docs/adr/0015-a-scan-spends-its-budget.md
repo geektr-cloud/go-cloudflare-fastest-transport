@@ -1,5 +1,10 @@
 # A scan spends its budget
 
+> **Superseded by [ADR-0018](0018-one-sweep-one-interval.md).** A sweep is now
+> bounded by patience rather than by a budget, but the reasoning below about
+> "a full pool is not a reason to stop" is still the rule.
+
+
 `Start` and the hourly loop run `Scan(budget)` to completion. The pool being full
 is not a stop condition.
 

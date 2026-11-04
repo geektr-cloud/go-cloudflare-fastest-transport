@@ -9,11 +9,16 @@ ageing an opinion, not about discovering a fact.
 
 ### Pools
 
-**CF address pool**:
-One Cloudflare CIDR block, identified by the integer form of its network
-address. The unit that is *sampled*: you pick IPs out of it by random draw.
-_Distinct from_ the transport pools below, which hold IPs already sampled.
+**Block**:
+One measured CIDR range: the shape of the candidate space, not a unit anything
+is keyed by.
 _Avoid_: subnet, range, segment
+
+**Address pool**:
+One `/24`. It is the identity of a `ScoredIP` and the unit the traversal walks —
+small enough that "how do these addresses behave" is a meaningful question.
+_Distinct from_ the transport pools below, which hold IPs already measured.
+_Avoid_: block, subnet, group
 
 **Transport pool**:
 A bounded collection of `ScoredIP` entries that a transport selects from. There
@@ -56,33 +61,27 @@ probe results are **discarded rather than recorded** — a failed probe through 
 broken local network says nothing about the IP.
 _Avoid_: health check, connectivity monitor
 
-**Scan**:
-Sampling CF address pools and probing what comes out, to feed the low-latency
-pool. A scan is how IPs enter the system.
-_Avoid_: crawl, sweep, discover
+**Traversal**:
+The block list walked as `(block, host)` pairs, each visited exactly once per
+cycle. It is the only thing that knows where the search has been; callers ask it
+for the next address and nothing else.
+_Avoid_: iterator, sampler, cursor
 
-**Patrol**:
-Re-measuring every member of both transport pools to refresh their scores. Its
-cost is bounded by pool capacity, so it is cheap and frequent. It is serialised
-against recruit.
-_Avoid_: refresh, recheck, monitor
+**Sweep**:
+An unbounded-looking run of probes that ends when the pool stops improving. It
+is how a newly started process turns a handful of seeds into a pool.
+_Avoid_: scan, crawl, full pass
 
-**Patrol intensity**:
-The ceiling on how many candidates one scan may probe, relative to the number the
-pre-rewrite pool manager generated (one per `/24`, ≈6k): `1` allows that volume,
-`0.5` allows half, capped at 4. A ceiling, not a quota — a scan stops once the
-pool is stocked.
-_Avoid_: effort, level, rate
+**Patience**:
+How many consecutive probes without an improvement end a sweep. Expressed as a
+fraction of one full traversal cycle, so the same value means "a large slice of
+the space" for a big block list and "a few addresses" for a small one.
+_Avoid_: intensity, budget, limit
 
-**Scan budget**:
-The candidate count a scan is allowed to spend, derived from patrol intensity.
-Distinct from the scan's cost, which is usually far below its budget.
-
-**Recruit**:
-A small, frequent scan aimed at replenishing the pools rather than exploring
-all address pools. Recruits are judged on their own merits: an IP rejected by a
-previous patrol may be recruited again if it now scores well enough.
-_Avoid_: refill, top-up
+**Improvement**:
+A measurement that grew the pool or raised its worst score. Anything else —
+a failure, a slow address, a worse address — is not, which is what makes the
+stopping rule independent of link quality.
 
 **Initialization**:
 The one-time bootstrap before the transport is returned: measure a candidate
@@ -110,7 +109,7 @@ _Avoid_: candidate set, elite
 
 **Minimum score**:
 A per-pool floor. An entry scoring below it is discarded outright, not merely
-deprioritised. Scans and patrols produce entries that fail this test all the
+deprioritised. Sweeps and patrols produce entries that fail this test all the
 time; that is the mechanism by which a bad IP leaves the system.
 _Avoid_: threshold, cutoff
 

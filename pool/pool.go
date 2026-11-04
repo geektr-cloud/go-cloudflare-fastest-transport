@@ -10,8 +10,8 @@ import (
 	"sync"
 )
 
-// PoolID identifies a Cloudflare address pool: the integer form of the CIDR
-// block's network address.
+// PoolID identifies the /24 an address belongs to: the integer form of the /24
+// network address.
 type PoolID uint32
 
 // ScoredIP is one candidate IP and the score it earned.
@@ -38,10 +38,6 @@ type Config struct {
 	// MinimumScore is the floor. An entry scoring below it is discarded
 	// outright rather than merely deprioritised.
 	MinimumScore float64
-
-	// MaxPerPool caps how many entries from one address pool may be held at
-	// once, so a single CIDR block can't crowd out the others.
-	MaxPerPool int
 }
 
 // Pool is a score-ordered collection of ScoredIP with bounded capacity.
@@ -55,7 +51,6 @@ type Pool struct {
 	mu      sync.RWMutex
 	entries []ScoredIP       // sorted by Score, descending
 	index   map[ScoredIP]int // (PoolID, IP) → position in entries
-	perPool map[PoolID]int   // PoolID → how many entries held
 }
 
 // New returns a Pool bounded by cfg.
@@ -64,9 +59,8 @@ func New(cfg Config) *Pool {
 		cfg.Capacity = 1
 	}
 	return &Pool{
-		cfg:     cfg,
-		index:   make(map[ScoredIP]int),
-		perPool: make(map[PoolID]int),
+		cfg:   cfg,
+		index: make(map[ScoredIP]int),
 	}
 }
 
@@ -80,11 +74,26 @@ func (p *Pool) Len() int {
 	return len(p.entries)
 }
 
+// Stats reports the two numbers that answer "did that measurement help": how
+// many entries are held and what the worst score is.
+//
+// An admission that evicts the worst entry raises the worst score; one that
+// grows the pool raises the count. Either is an improvement; a measurement that
+// only reshuffles the middle is not.
+func (p *Pool) Stats() (n int, worst float64) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if len(p.entries) == 0 {
+		return 0, 0
+	}
+	return len(p.entries), p.entries[len(p.entries)-1].Score
+}
+
 // Push admits an entry.
 //
 // If PoolID and IP already exist the score is replaced in place. Otherwise the
-// entry is admitted subject to MinimumScore and MaxPerPool; when the pool is
-// full the lowest scorer is evicted to make room. A push that is rejected leaves
+// entry is admitted subject to MinimumScore; when the pool is full the lowest
+// scorer is evicted to make room. A push that is rejected leaves
 // the pool untouched.
 //
 // Push reports whether the entry is in the pool afterwards.
@@ -102,21 +111,6 @@ func (p *Pool) Push(s ScoredIP) bool {
 	if pos, ok := p.index[identity(s)]; ok {
 		p.setAt(pos, s)
 		return true
-	}
-
-	if p.cfg.MaxPerPool > 0 && p.perPool[s.PoolID] >= p.cfg.MaxPerPool {
-		// This address pool is saturated. Admit only if the newcomer beats the
-		// worst member from the same address pool.
-		worst := p.worstFromPool(s.PoolID)
-		if worst < 0 {
-			return false
-		}
-		cmp := compare(s, p.entries[worst])
-		if cmp > 0 {
-			// Not better than the worst member of this address pool.
-			return false
-		}
-		p.removeAt(worst)
 	}
 
 	for len(p.entries) >= p.cfg.Capacity {
@@ -214,7 +208,6 @@ func (p *Pool) insertAt(pos int, s ScoredIP) {
 	copy(p.entries[pos+1:], p.entries[pos:])
 	p.entries[pos] = s
 	p.reindexFrom(pos)
-	p.perPool[s.PoolID]++
 }
 
 func (p *Pool) removeAt(pos int) {
@@ -222,21 +215,9 @@ func (p *Pool) removeAt(pos int) {
 	p.entries = append(p.entries[:pos], p.entries[pos+1:]...)
 	delete(p.index, identity(s))
 	p.reindexFrom(pos)
-	if p.perPool[s.PoolID]--; p.perPool[s.PoolID] <= 0 {
-		delete(p.perPool, s.PoolID)
-	}
 }
 
 func (p *Pool) setAt(pos int, s ScoredIP) {
-	old := p.entries[pos]
-
-	if old.PoolID != s.PoolID {
-		if p.perPool[old.PoolID]--; p.perPool[old.PoolID] <= 0 {
-			delete(p.perPool, old.PoolID)
-		}
-		p.perPool[s.PoolID]++
-	}
-
 	// Remove the old entry, then re-insert the new one in sorted position.
 	p.entries = append(p.entries[:pos], p.entries[pos+1:]...)
 	p.insertAtNoCount(p.rank(s), s)
@@ -261,17 +242,6 @@ func (p *Pool) worst() int {
 		return -1
 	}
 	return len(p.entries) - 1
-}
-
-func (p *Pool) worstFromPool(id PoolID) int {
-	worst := -1
-	for i := len(p.entries) - 1; i >= 0; i-- {
-		if p.entries[i].PoolID == id {
-			worst = i
-			break
-		}
-	}
-	return worst
 }
 
 func (p *Pool) remove(s ScoredIP) {

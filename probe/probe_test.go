@@ -259,3 +259,39 @@ func TestNewAppliesDefaults(t *testing.T) {
 		t.Errorf("speed url = %q", p.speedURL)
 	}
 }
+
+// The rate is computed over the middle of the transfer, so the slow start does
+// not drag it down and the tail does not decide it.
+func TestSpeedTrimsTheEnds(t *testing.T) {
+	// 10 samples: the first and last tenths carry no bytes, the middle is a
+	// steady 1 MB/s.
+	var samples []sample
+	var n int64
+	for i := 0; i < 10; i++ {
+		samples = append(samples, sample{at: time.Duration(i) * 100 * time.Millisecond, n: n})
+		if i >= 1 && i < 9 {
+			n += 100 << 10 // 100 KiB per 100ms = 1 MB/s
+		}
+	}
+
+	got := trimmedRate(samples)
+	if got < 900<<10 || got > 1100<<10 {
+		t.Fatalf("trimmedRate = %.0f B/s, want ~1 MB/s", got)
+	}
+}
+
+// A transfer with no middle at all must not divide by zero or report an
+// invented rate.
+func TestSpeedTrimsDegenerateTransfers(t *testing.T) {
+	if got := trimmedRate(nil); got != 0 {
+		t.Fatalf("empty trace = %v", got)
+	}
+	if got := trimmedRate([]sample{{at: 0, n: 1000}}); got != 0 {
+		t.Fatalf("single sample = %v", got)
+	}
+	// Everything arrived at once and then stalled: the measurable middle is
+	// empty, so the honest answer is zero rather than infinity.
+	if got := trimmedRate([]sample{{at: 0, n: 1000}, {at: 150 * time.Millisecond, n: 1000}}); got != 0 {
+		t.Fatalf("stalled transfer = %v", got)
+	}
+}

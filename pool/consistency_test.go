@@ -7,11 +7,11 @@ import (
 	"testing"
 )
 
-// The index, the sorted slice and the per-pool counters are three views of the
-// same fact; any operation that leaves them disagreeing shows up as a stale
-// entry that can never be found or evicted again.
+// The index and the sorted slice are two views of the same fact; any operation
+// that leaves them disagreeing shows up as a stale entry that can never be
+// found or evicted again.
 func TestConsistencyAfterChurn(t *testing.T) {
-	p := New(Config{Capacity: 16, MinimumScore: 50, MaxPerPool: 4})
+	p := New(Config{Capacity: 16, MinimumScore: 50})
 	rng := rand.New(rand.NewSource(42))
 
 	for i := 0; i < 5000; i++ {
@@ -58,30 +58,11 @@ func assertConsistent(t *testing.T, p *Pool) {
 			t.Fatalf("index[%v] = %d,%v want %d", identity(e), got, ok, pos)
 		}
 	}
-
-	// Per-pool counters agree with the slice.
-	want := map[PoolID]int{}
-	for _, e := range all {
-		want[e.PoolID]++
-	}
-	for id, n := range want {
-		if p.perPool[id] != n {
-			t.Fatalf("perPool[%d] = %d, want %d", id, p.perPool[id], n)
-		}
-		if p.cfg.MaxPerPool > 0 && n > p.cfg.MaxPerPool {
-			t.Fatalf("pool %d holds %d > MaxPerPool %d", id, n, p.cfg.MaxPerPool)
-		}
-	}
-	for id := range p.perPool {
-		if want[id] == 0 {
-			t.Fatalf("perPool has stale key %d", id)
-		}
-	}
 }
 
 // Selection is called per request while patrols mutate the pool.
 func TestConcurrentReadWrite(t *testing.T) {
-	p := New(Config{Capacity: 32, MinimumScore: 10, MaxPerPool: 8})
+	p := New(Config{Capacity: 32, MinimumScore: 10})
 
 	var wg sync.WaitGroup
 

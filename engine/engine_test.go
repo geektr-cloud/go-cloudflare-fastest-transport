@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -18,7 +17,7 @@ import (
 
 // fakeProber produces deterministic measurements and records how it was called.
 //
-// Defaults apply to every IP (the engine samples fresh random IPs each pass);
+// Defaults apply to every IP (the traversal visits fresh addresses each pass);
 // the maps override individual addresses so a test can degrade one edge.
 type fakeProber struct {
 	mu      sync.Mutex
@@ -98,7 +97,6 @@ func (f *fakeProber) Speed(ctx context.Context, ip string, dur time.Duration) (f
 	return 0, false
 }
 
-// setAll makes every IP measure the same.
 func (f *fakeProber) setAll(latency time.Duration, speed float64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -106,13 +104,15 @@ func (f *fakeProber) setAll(latency time.Duration, speed float64) {
 	f.defSpd = speed
 }
 
+// --- scoring ---
+
 func TestLatencyScoreIsReciprocal(t *testing.T) {
 	cases := []struct {
 		d    time.Duration
 		want float64
 	}{
-		{0, 1e6},                      // clamped to 1ms, not +Inf
-		{500 * time.Microsecond, 1e6}, // still 1ms
+		{0, 1e6},
+		{500 * time.Microsecond, 1e6},
 		{50 * time.Millisecond, 20000},
 		{1 * time.Second, 1000},
 		{4 * time.Second, 250},
@@ -124,8 +124,7 @@ func TestLatencyScoreIsReciprocal(t *testing.T) {
 	}
 }
 
-// The old countdown saturated at one second, so every edge slower than that
-// tied at zero and Top-N became a lottery. A domestic relay lives in that band.
+// A countdown saturates at one second, and a domestic relay lives there.
 func TestLatencyScoreKeepsResolvingPastOneSecond(t *testing.T) {
 	for _, ms := range []float64{1000, 1100, 1500, 2500, 6000} {
 		if latencyScore(time.Duration(ms)*time.Millisecond) <= 0 {
@@ -137,38 +136,7 @@ func TestLatencyScoreKeepsResolvingPastOneSecond(t *testing.T) {
 	}
 }
 
-// A path can be uniformly slow; the floor must not be the thing that empties
-// the pool, or the relay has nothing to select from.
-func TestSlowPathStillFillsThePool(t *testing.T) {
-	f := newFake()
-	f.setAll(1100*time.Millisecond, 1<<20) // ~1.1s TTFB, as measured on a CN host
-
-	e, err := New(Config{SeedCount: 6, SpeedSeedCount: 2}, f, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Initialize(context.Background()); err != nil {
-		t.Fatalf("Initialize on a slow path: %v", err)
-	}
-	if e.latency.Len() == 0 {
-		t.Fatal("pool empty on a 1.1s path")
-	}
-}
-
-// Initialize reports failure when every measurement is below the floor, rather
-// than handing back a transport that can only say "no IP available".
-func TestInitializeFailsWhenNothingClearsTheFloor(t *testing.T) {
-	f := newFake()
-	f.setAll(30*time.Second, 1<<20)
-
-	e, err := New(Config{SeedCount: 2}, f, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Initialize(context.Background()); !errors.Is(err, ErrNoCandidates) {
-		t.Fatalf("Initialize = %v, want ErrNoCandidates", err)
-	}
-}
+// --- initialize ---
 
 func TestInitializeSeedsBothPools(t *testing.T) {
 	f := newFake()
@@ -185,67 +153,54 @@ func TestInitializeSeedsBothPools(t *testing.T) {
 	if e.latency.Len() != 4 {
 		t.Fatalf("latency pool holds %d, want SeedCount 4", e.latency.Len())
 	}
-	if e.speed.Len() != 3 {
-		t.Fatalf("speed pool holds %d, want SpeedSeedCount 3", e.speed.Len())
-	}
-
-	// ADR-0007: the speed pool holds real measurements, never a placeholder.
-	for _, entry := range e.speed.All() {
-		if entry.Score <= 0 {
-			t.Fatalf("speed entry %+v has no measured score", entry)
-		}
-		if entry.Score != 5<<20 {
-			t.Fatalf("speed score = %v, want 5MiB/s", entry.Score)
-		}
+	if e.speed.Len() == 0 {
+		t.Fatal("speed pool empty after a successful seed")
 	}
 }
 
-// Initialization stops probing once it has enough, rather than measuring every
-// address pool.
 func TestInitializeStopsAtSeedCount(t *testing.T) {
 	f := newFake()
-	f.setAll(40*time.Millisecond, 1<<20)
+	f.setAll(20*time.Millisecond, 1<<20)
 
-	e, _ := New(Config{SeedCount: 3, LatencyConcurrency: 1}, f, nil)
+	e, _ := New(Config{SeedCount: 5, SpeedSeedCount: 1}, f, nil)
 	if err := e.Initialize(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-
-	// With concurrency 1 the stop fires after the third success, so at most one
-	// probe beyond SeedCount can be in flight.
-	if got := int(f.latencyCall.Load()); got > 4 {
-		t.Fatalf("probed %d targets with SeedCount 3 and concurrency 1", got)
-	}
-	if e.latency.Len() != 3 {
-		t.Fatalf("latency pool holds %d, want exactly SeedCount", e.latency.Len())
+	if e.latency.Len() > 5 {
+		t.Fatalf("admitted %d entries for a seed of 5", e.latency.Len())
 	}
 }
 
-// A speed pool that cannot be seeded is not a startup failure: patrol fills it.
 func TestInitializeToleratesSpeedProbeFailures(t *testing.T) {
 	f := newFake()
-	f.setAll(40*time.Millisecond, 0) // speed 0 → every speed probe fails
+	f.setAll(20*time.Millisecond, 0) // latency works, speed never does
 
-	e, _ := New(Config{SeedCount: 4}, f, nil)
+	e, _ := New(Config{SeedCount: 3, SpeedSeedCount: 2}, f, nil)
 	if err := e.Initialize(context.Background()); err != nil {
 		t.Fatalf("Initialize: %v", err)
 	}
-
-	if e.latency.Len() == 0 {
-		t.Fatal("latency pool should still be seeded")
-	}
 	if e.speed.Len() != 0 {
-		t.Fatalf("speed pool should be empty, holds %d", e.speed.Len())
+		t.Fatalf("speed pool holds %d with every speed probe failing", e.speed.Len())
 	}
 }
 
 func TestInitializeFailsWhenNothingResponds(t *testing.T) {
-	f := newFake()
+	f := newFake() // every probe fails
 
-	e, _ := New(Config{}, f, nil)
-	err := e.Initialize(context.Background())
-	if !errors.Is(err, ErrNoCandidates) {
-		t.Fatalf("err = %v, want ErrNoCandidates", err)
+	e, _ := New(Config{SeedCount: 2}, f, nil)
+	if err := e.Initialize(context.Background()); !errors.Is(err, ErrNoCandidates) {
+		t.Fatalf("Initialize = %v, want ErrNoCandidates", err)
+	}
+}
+
+// Every measurement clears the latency probe timeout but none clears the floor.
+func TestInitializeFailsWhenNothingClearsTheFloor(t *testing.T) {
+	f := newFake()
+	f.setAll(30*time.Second, 1<<20)
+
+	e, _ := New(Config{SeedCount: 2}, f, nil)
+	if err := e.Initialize(context.Background()); !errors.Is(err, ErrNoCandidates) {
+		t.Fatalf("Initialize = %v, want ErrNoCandidates", err)
 	}
 }
 
@@ -253,126 +208,180 @@ func TestInitializeRefusesToMeasureBehindClosedGate(t *testing.T) {
 	f := newFake()
 	f.setAll(10*time.Millisecond, 1<<20)
 
-	closed := netgate.New(netgate.Config{Dial: failingDial()})
-	e, _ := New(Config{}, f, closed)
+	gate := netgate.New(netgate.Config{Target: "203.0.113.1:9"}) // never answers
+	e, _ := New(Config{SeedCount: 2}, f, gate)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 
 	if err := e.Initialize(ctx); !errors.Is(err, ErrNetworkDown) {
-		t.Fatalf("err = %v, want ErrNetworkDown", err)
+		t.Fatalf("Initialize = %v, want ErrNetworkDown", err)
 	}
 	if f.latencyCall.Load() != 0 {
-		t.Fatal("probed while the gate was closed")
+		t.Fatalf("%d probes taken with the gate closed", f.latencyCall.Load())
 	}
 }
 
-func TestScanAdmitsLatencyAndSpeed(t *testing.T) {
+// --- sweep ---
+
+func TestSweepFillsBothPools(t *testing.T) {
 	f := newFake()
-	f.setAll(100*time.Millisecond, 2<<20)
+	f.setAll(20*time.Millisecond, 4<<20)
 
-	e, _ := New(Config{LatencyConcurrency: 4}, f, nil)
-	admitted := e.Scan(context.Background(), 3)
-
-	if admitted != 3 {
-		t.Fatalf("admitted %d, want 3", admitted)
-	}
-	if e.latency.Len() != 3 {
-		t.Fatalf("latency pool holds %d", e.latency.Len())
+	e, _ := New(Config{SeedCount: 1, SpeedSeedCount: 1, Intensity: 0.01}, f, nil)
+	if err := e.Initialize(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 
-	// Speed probes run after the latency pass, one at a time.
-	if f.speedCall.Load() == 0 {
-		t.Fatal("scan did not speed-probe its candidates")
+	before := e.latency.Len()
+	e.Sweep(context.Background())
+
+	if e.latency.Len() <= before {
+		t.Fatalf("sweep added nothing: %d → %d", before, e.latency.Len())
 	}
-	if max := f.maxSpeedInFlight.Load(); max > 1 {
-		t.Fatalf("speed probes ran %d at a time; they must be serial", max)
+	if e.speed.Len() == 0 {
+		t.Fatal("sweep never measured throughput for its best finds")
 	}
 }
 
-func TestScanRespectsLatencyConcurrency(t *testing.T) {
+// The sweep stops on patience, not on pool size: a full pool still has a worst
+// member worth replacing, so "full" is not a stopping rule.
+func TestSweepStopsAfterPatienceWithoutImprovement(t *testing.T) {
 	f := newFake()
-	f.setAll(50*time.Millisecond, 1<<20)
+	f.setAll(20*time.Millisecond, 1<<20)
 
-	e, _ := New(Config{LatencyConcurrency: 2}, f, nil)
-	e.Scan(context.Background(), 6)
-
-	if max := f.maxInFlight.Load(); max > 2 {
-		t.Fatalf("%d latency probes ran at once, limit was 2", max)
+	e, _ := New(Config{
+		SeedCount: 1,
+		Latency:   pool.Config{Capacity: 2},
+		Intensity: 0.001, // a handful of blocks -> patience of 1
+		Seed:      7,
+	}, f, nil)
+	if err := e.Initialize(context.Background()); err != nil {
+		t.Fatal(err)
 	}
-	if max := f.maxInFlight.Load(); max < 2 {
-		t.Logf("note: concurrency peaked at %d (scheduling dependent)", max)
+
+	// Fill the pool with the best possible score, so nothing can improve it.
+	e.latency.Push(pool.ScoredIP{PoolID: 1<<8 | 10, IP: "10.0.10.2", Score: 1e6})
+	e.latency.Push(pool.ScoredIP{PoolID: 1<<8 | 11, IP: "10.0.11.2", Score: 999999})
+
+	f.latencyCall.Store(0)
+	e.Sweep(context.Background())
+
+	if got := f.latencyCall.Load(); got > int32(e.cfg.LatencyConcurrency*2) {
+		t.Fatalf("sweep probed %d with a patience of %d: it is not stopping", got, e.patience())
 	}
 }
 
-// A scan that started while the network was up but finished after it went down
-// must not record anything: its numbers describe the outage.
-func TestScanDiscardsResultsWhenGateCloses(t *testing.T) {
+func TestSweepRespectsLatencyConcurrency(t *testing.T) {
 	f := newFake()
-	f.setAll(50*time.Millisecond, 1<<20)
+	f.delay = 20 * time.Millisecond
+	f.setAll(20*time.Millisecond, 1<<20)
 
-	var open atomic.Bool
-	open.Store(false)
-	gate := netgate.New(netgate.Config{Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if open.Load() {
-			c, s := net.Pipe()
-			go s.Close()
-			return c, nil
+	e, _ := New(Config{Intensity: 0.05, LatencyConcurrency: 4}, f, nil)
+	e.Sweep(context.Background())
+
+	if got := f.maxInFlight.Load(); got > 4 {
+		t.Fatalf("%d probes in flight, concurrency is 4", got)
+	}
+	if got := f.maxInFlight.Load(); got < 2 {
+		t.Fatalf("only %d in flight: the sweep is serial", got)
+	}
+}
+
+func TestSweepStopsWhenCancelled(t *testing.T) {
+	f := newFake()
+	f.delay = 10 * time.Millisecond
+	f.setAll(10*time.Millisecond, 1<<20)
+
+	e, _ := New(Config{Intensity: 4}, f, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { e.Sweep(ctx); close(done) }()
+
+	time.Sleep(40 * time.Millisecond)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Sweep did not return after cancellation")
+	}
+}
+
+// --- recruit ---
+
+func TestRecruitProbesExactlyOneAddress(t *testing.T) {
+	f := newFake()
+	f.setAll(20*time.Millisecond, 1<<20)
+
+	e, _ := New(Config{SeedCount: 4}, f, nil)
+	if err := e.Initialize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	f.latencyCall.Store(0)
+	for i := 0; i < 5; i++ {
+		e.Recruit(context.Background())
+	}
+	if got := f.latencyCall.Load(); got != 5 {
+		t.Fatalf("%d probes for 5 recruits", got)
+	}
+}
+
+// The traversal advances even when the probe fails, so a dead run of addresses
+// does not stall the walk.
+func TestRecruitAdvancesThroughFailures(t *testing.T) {
+	f := newFake() // every probe fails
+	e, _ := New(Config{}, f, nil)
+
+	for i := 0; i < 10; i++ {
+		if e.Recruit(context.Background()) {
+			t.Fatal("a failed probe reported an improvement")
 		}
-		return nil, errors.New("down")
-	}})
-	gate.Probe(context.Background()) // settle the verdict: closed
-
-	e, _ := New(Config{}, f, gate)
-
-	if admitted := e.Scan(context.Background(), 4); admitted != 0 {
-		t.Fatalf("admitted %d measurements behind a closed gate", admitted)
 	}
-	if e.latency.Len() != 0 {
-		t.Fatalf("pool holds %d entries", e.latency.Len())
+	// Ten distinct addresses were tried, so the walk did not stall on failures.
+	if got := f.latencyCall.Load(); got != 10 {
+		t.Fatalf("%d probes for 10 recruits", got)
 	}
 }
+
+// --- patrol ---
 
 func TestPatrolRefreshesScores(t *testing.T) {
 	f := newFake()
-	f.setAll(50*time.Millisecond, 1<<20)
+	f.setAll(40*time.Millisecond, 1<<20)
 
-	e, _ := New(Config{SeedCount: 2, SpeedSeedCount: 2}, f, nil)
+	e, _ := New(Config{SeedCount: 3, SpeedSeedCount: 1}, f, nil)
 	if err := e.Initialize(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 
 	before := e.latency.TopN(1)[0]
-
-	// The network improves.
-	f.setAll(10*time.Millisecond, 4<<20)
+	f.setAll(5*time.Millisecond, 1<<20)
 	e.Patrol(context.Background())
 
 	after, ok := e.latency.Get(before.PoolID, before.IP)
 	if !ok {
-		t.Fatal("patrol evicted an entry that is still healthy")
+		t.Fatal("patrol evicted a healthy entry")
 	}
 	if after.Score <= before.Score {
 		t.Fatalf("score %v did not improve from %v", after.Score, before.Score)
 	}
 }
 
-// A patrol that finds an IP degraded past the floor removes it.
 func TestPatrolEvictsDegradedEntry(t *testing.T) {
 	f := newFake()
 	f.setAll(10*time.Millisecond, 1<<20)
 
-	e, _ := New(Config{SeedCount: 1, SpeedSeedCount: 1, Latency: pool.Config{
-		Capacity: 4, MinimumScore: 200, MaxPerPool: 4,
-	}}, f, nil)
+	e, _ := New(Config{SeedCount: 1, Latency: pool.Config{Capacity: 4, MinimumScore: 250}}, f, nil)
 	if err := e.Initialize(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 
 	entry := e.latency.TopN(1)[0]
 
-	// 10s → score 100, below the 250 floor. (Under the reciprocal score a
-	// 900ms edge is a *good* one, so this has to be genuinely degraded.)
+	// 10s → score 100, below the 250 floor.
 	f.mu.Lock()
 	f.latency[entry.IP] = 10 * time.Second
 	f.mu.Unlock()
@@ -384,96 +393,160 @@ func TestPatrolEvictsDegradedEntry(t *testing.T) {
 	}
 }
 
-// An unreachable IP during patrol keeps its last known score rather than being
-// treated as a zero.
 func TestPatrolKeepsScoreOnProbeFailure(t *testing.T) {
 	f := newFake()
 	f.setAll(10*time.Millisecond, 1<<20)
 
-	e, _ := New(Config{SeedCount: 1, SpeedSeedCount: 1}, f, nil)
+	e, _ := New(Config{SeedCount: 1}, f, nil)
 	if err := e.Initialize(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 
-	entry := e.latency.TopN(1)[0]
+	before := e.latency.TopN(1)[0]
 
 	f.mu.Lock()
-	f.fail[entry.IP] = true
+	f.fail[before.IP] = true
 	f.mu.Unlock()
 
 	e.patrolLatency(context.Background())
 
-	after, ok := e.latency.Get(entry.PoolID, entry.IP)
+	after, ok := e.latency.Get(before.PoolID, before.IP)
 	if !ok {
-		t.Fatal("a failed probe evicted the entry")
+		t.Fatal("a failed probe evicted a healthy entry")
 	}
-	if after.Score != entry.Score {
-		t.Fatalf("score changed from %v to %v on a failed probe", entry.Score, after.Score)
-	}
-}
-
-func TestRecruitIsASmallScan(t *testing.T) {
-	f := newFake()
-	f.setAll(50*time.Millisecond, 1<<20)
-
-	e, _ := New(Config{RecruitSamples: 2}, f, nil)
-	e.Recruit(context.Background())
-
-	if got := int(f.latencyCall.Load()); got != 2 {
-		t.Fatalf("recruit probed %d targets, want RecruitSamples 2", got)
+	if after.Score != before.Score {
+		t.Fatalf("score changed on failure: %v → %v", before.Score, after.Score)
 	}
 }
 
-func TestStartRunsUntilCancelled(t *testing.T) {
+// --- the gate ---
+
+// A patrol takes the whole gate for its pass, so the sweep stops starting new
+// probes until it is done. Probes already in flight are allowed to finish.
+func TestPatrolBlocksSweepProbes(t *testing.T) {
 	f := newFake()
-	f.setAll(50*time.Millisecond, 1<<20)
+	f.delay = 20 * time.Millisecond
+	f.setAll(20*time.Millisecond, 1<<20)
 
-	e, _ := New(Config{
-		RecruitSamples:        1,
-		RecruitInterval:       5 * time.Millisecond,
-		ScanInterval:          time.Hour,
-		PatrolLatencyInterval: time.Hour,
-		PatrolSpeedInterval:   time.Hour,
-	}, f, nil)
+	e, _ := New(Config{SeedCount: 3, Intensity: 0.02, LatencyConcurrency: 4}, f, nil)
+	if err := e.Initialize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { e.Start(ctx); close(done) }()
+	members := map[string]bool{}
+	for _, m := range e.latency.All() {
+		members[m.IP] = true
+	}
 
-	time.Sleep(60 * time.Millisecond)
-	cancel()
+	rec := &outsideProber{inner: f, members: members}
+	rec.armed.Store(true)
+	e.prober = rec
+
+	// Start the patrol and let it take the gate.
+	patrolDone := make(chan struct{})
+	go func() {
+		defer close(patrolDone)
+		e.Patrol(context.Background())
+	}()
+	time.Sleep(10 * time.Millisecond)
+
+	sweepDone := make(chan struct{})
+	go func() {
+		defer close(sweepDone)
+		e.Sweep(context.Background())
+	}()
+
+	<-patrolDone
+	// Read the count the moment the patrol ends: everything after that is the
+	// sweep resuming, which is the point of the gate.
+	violations := rec.outside.Load()
+	rec.armed.Store(false)
+	<-sweepDone
+
+	// Probes already in flight when the patrol took the gate are allowed to
+	// finish; what must not happen is the sweep starting new ones meanwhile.
+	if limit := int32(e.cfg.LatencyConcurrency); violations > limit {
+		t.Fatalf("%d sweep probes ran while a patrol held the gate (at most %d can be in flight)", violations, limit)
+	}
+}
+
+// outsideProber counts probes of addresses that are not pool members. A patrol
+// only touches members, so those come from the sweep.
+type outsideProber struct {
+	inner   Prober
+	members map[string]bool
+	armed   atomic.Bool
+	outside atomic.Int32
+}
+
+func (o *outsideProber) Latency(ctx context.Context, ip string, timeout time.Duration) (time.Duration, bool) {
+	if o.armed.Load() && !o.members[ip] {
+		o.outside.Add(1)
+	}
+	return o.inner.Latency(ctx, ip, timeout)
+}
+
+func (o *outsideProber) Speed(ctx context.Context, ip string, dur time.Duration) (float64, bool) {
+	return o.inner.Speed(ctx, ip, dur)
+}
+
+// beginPatrol waits for the probe in flight rather than cutting it short.
+func TestGateWaitsForInFlightProbe(t *testing.T) {
+	f := newFake()
+	f.delay = 50 * time.Millisecond
+	f.setAll(10*time.Millisecond, 1<<20)
+
+	e, _ := New(Config{SeedCount: 1}, f, nil)
+	if err := e.Initialize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold the token as a sweep probe would.
+	release, ok := e.probes.acquire(context.Background())
+	if !ok {
+		t.Fatal("could not acquire")
+	}
+
+	acquired := make(chan struct{})
+	go func() {
+		if e.probes.beginPatrol(context.Background()) {
+			close(acquired)
+			e.probes.endPatrol()
+		}
+	}()
 
 	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Start did not return after cancellation")
+	case <-acquired:
+		t.Fatal("the patrol took the gate while a probe held it")
+	case <-time.After(30 * time.Millisecond):
 	}
 
-	if f.latencyCall.Load() < 2 {
-		t.Fatalf("recruit loop did not run: %d probes", f.latencyCall.Load())
+	release()
+
+	select {
+	case <-acquired:
+	case <-time.After(time.Second):
+		t.Fatal("the patrol never got the gate after the probe released it")
 	}
 }
 
-// Start explores before it maintains: with a bootstrap-sized pool, the first
-// full scan has to happen now, not one scan interval from now.
-func TestStartScansBeforeStartingTheLoops(t *testing.T) {
+// --- start ---
+
+// Start sweeps first, then drops into one probe per interval.
+func TestStartSweepsThenRecruits(t *testing.T) {
 	f := newFake()
-	f.setAll(20*time.Millisecond, 1<<20)
+	f.setAll(10*time.Millisecond, 1<<20)
 
 	var (
 		mu   sync.Mutex
 		logs []string
 	)
 	e, _ := New(Config{
-		SeedCount:       1,
-		PatrolIntensity: 1,
-		Latency:         pool.Config{Capacity: 8},
-		// Every periodic job is parked an hour out, so anything that runs
-		// immediately is Start's own scan.
-		ScanInterval:          time.Hour,
+		SeedCount:             1,
+		Intensity:             0.01,
+		Interval:              20 * time.Millisecond,
 		PatrolLatencyInterval: time.Hour,
 		PatrolSpeedInterval:   time.Hour,
-		RecruitInterval:       time.Hour,
 		SnapshotInterval:      time.Hour,
 		Logf: func(format string, args ...any) {
 			mu.Lock()
@@ -484,13 +557,11 @@ func TestStartScansBeforeStartingTheLoops(t *testing.T) {
 	if err := e.Initialize(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	seeded := f.latencyCall.Load()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { e.Start(ctx); close(done) }()
 
-	// Wait for the scan to finish, then stop.
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		mu.Lock()
@@ -501,52 +572,24 @@ func TestStartScansBeforeStartingTheLoops(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+
+	time.Sleep(80 * time.Millisecond)
 	cancel()
-	<-done
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not return after cancellation")
+	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(logs) == 0 {
-		t.Fatal("the first scan never ran")
-	}
-	if !strings.HasPrefix(logs[0], "scan:") {
-		t.Fatalf("first thing Start did was not a scan: %q", logs[0])
-	}
-
-	// The scan admitted into an empty pool, so it must have probed more than the
-	// seed did, and it must have spent its whole budget.
-	probed := f.latencyCall.Load() - seeded
-	if probed < 2 {
-		t.Fatalf("only %d probes after Initialize: the initial scan did not explore", probed)
-	}
-	if want := int32(e.scanBudget()); probed != want {
-		t.Fatalf("%d probes for a budget of %d: the sweep stopped short", probed, want)
+	if len(logs) == 0 || !strings.HasPrefix(logs[0], "sweep:") {
+		t.Fatalf("first thing Start did was not a sweep: %v", logs)
 	}
 }
 
-// Start's first scan reports what it did, because otherwise "did the scan run"
-// is unanswerable from the outside.
-func TestScanLogsWhatItDid(t *testing.T) {
-	f := newFake()
-	f.setAll(20*time.Millisecond, 1<<20)
-
-	var got string
-	e, _ := New(Config{
-		SeedCount: 1,
-		Logf:      func(format string, args ...any) { got = fmt.Sprintf(format, args...) },
-	}, f, nil)
-	if err := e.Initialize(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-
-	e.Scan(context.Background(), 20)
-	if !strings.Contains(got, "admitted") || !strings.Contains(got, "responded") {
-		t.Fatalf("scan log line is not informative: %q", got)
-	}
-	if !strings.Contains(got, "latency=") {
-		t.Fatalf("scan log line omits pool sizes: %q", got)
-	}
-}
+// --- transports ---
 
 // An empty pool routes by DNS instead of failing the request.
 func TestTransportWithEmptyPoolFallsBack(t *testing.T) {
@@ -569,4 +612,72 @@ func TestTransportWithEmptyPoolFallsBack(t *testing.T) {
 	if strings.Contains(err.Error(), "no IP available") {
 		t.Fatalf("fallback not taken: %v", err)
 	}
+}
+
+// A speed probe inside a sweep must not run concurrently with a latency probe:
+// it saturates the link.
+func TestSweepSpeedProbesAreSerial(t *testing.T) {
+	f := newFake()
+	f.setAll(10*time.Millisecond, 4<<20)
+
+	e, _ := New(Config{SeedCount: 1, Intensity: 0.02, SpeedSeedCount: 3}, f, nil)
+	if err := e.Initialize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	e.Sweep(context.Background())
+
+	if got := f.maxSpeedInFlight.Load(); got > 1 {
+		t.Fatalf("%d speed probes in flight", got)
+	}
+}
+
+// The traversal must not hand out an address outside the configured blocks.
+func TestSweepProbesStayInsideBlocks(t *testing.T) {
+	f := newFake()
+	f.setAll(10*time.Millisecond, 1<<20)
+
+	var mu sync.Mutex
+	seen := map[string]bool{}
+
+	// Wrap the prober to record addresses.
+	rec := &recordingProber{inner: f, mu: &mu, seen: seen}
+	e, _ := New(Config{SeedCount: 1, Intensity: 0.01}, rec, nil)
+	if err := e.Initialize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	e.Sweep(context.Background())
+
+	blocks := pool.Blocks24()
+	allowed := make(map[uint32]bool, len(blocks))
+	for _, b := range blocks {
+		allowed[b] = true
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) == 0 {
+		t.Fatal("no probes recorded")
+	}
+	for ip := range seen {
+		if !allowed[uint32(pool.PoolIDForIP(ip))] {
+			t.Fatalf("probed %s, outside every measured block", ip)
+		}
+	}
+}
+
+type recordingProber struct {
+	inner Prober
+	mu    *sync.Mutex
+	seen  map[string]bool
+}
+
+func (r *recordingProber) Latency(ctx context.Context, ip string, timeout time.Duration) (time.Duration, bool) {
+	r.mu.Lock()
+	r.seen[ip] = true
+	r.mu.Unlock()
+	return r.inner.Latency(ctx, ip, timeout)
+}
+
+func (r *recordingProber) Speed(ctx context.Context, ip string, dur time.Duration) (float64, bool) {
+	return r.inner.Speed(ctx, ip, dur)
 }

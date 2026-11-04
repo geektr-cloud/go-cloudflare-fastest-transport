@@ -92,33 +92,49 @@ var cfCIDRs = []string{
 	"190.93.244.0/22",
 }
 
-// AddressPool is one Cloudflare CIDR range, identified by its network address.
-type AddressPool struct {
-	ID   PoolID
+// AddressBlock is one measured CIDR range. It is the shape of the candidate
+// space, not the unit a Pool is keyed by — that is the /24.
+type AddressBlock struct {
 	CIDR *net.IPNet
 }
 
-// AddressPools returns the CF address pools, in a stable order.
-func AddressPools() []AddressPool {
-	out := make([]AddressPool, 0, len(cfCIDRs))
+// AddressBlocks returns the measured ranges, in a stable order.
+func AddressBlocks() []AddressBlock {
+	out := make([]AddressBlock, 0, len(cfCIDRs))
 	for _, cidr := range cfCIDRs {
 		_, ipnet, err := net.ParseCIDR(cidr)
 		if err != nil {
 			continue
 		}
-		out = append(out, AddressPool{ID: PoolIDFromCIDR(ipnet), CIDR: ipnet})
+		out = append(out, AddressBlock{CIDR: ipnet})
 	}
 	return out
 }
 
-// PoolIDFromCIDR returns the identifier for an address pool: the integer form
-// of the network address.
-func PoolIDFromCIDR(ipnet *net.IPNet) PoolID {
-	ip := ipnet.IP.To4()
-	if ip == nil {
-		return 0
+// Blocks24 expands the measured ranges into the /24 network addresses they
+// cover. This is the list the traversal walks.
+func Blocks24() []uint32 {
+	var out []uint32
+	for _, b := range AddressBlocks() {
+		base := b.CIDR.IP.To4()
+		if base == nil {
+			continue
+		}
+		ones, bits := b.CIDR.Mask.Size()
+		if bits != 32 {
+			continue
+		}
+
+		net32 := toUint32(base)
+		if ones >= 24 {
+			out = append(out, net32&^0xff)
+			continue
+		}
+		for i := uint32(0); i < 1<<(24-ones); i++ {
+			out = append(out, net32+i<<8)
+		}
 	}
-	return PoolID(uint32(ip[0])<<24 | uint32(ip[1])<<16 | uint32(ip[2])<<8 | uint32(ip[3]))
+	return out
 }
 
 // SampleFromCIDR draws one usable IP at random from ipnet.
@@ -179,45 +195,31 @@ func toUint32(ip net.IP) uint32 {
 	return uint32(ip[0])<<24 | uint32(ip[1])<<16 | uint32(ip[2])<<8 | uint32(ip[3])
 }
 
-// PoolIDFromIP returns the PoolID for an IP that is not necessarily inside a
-// published range.
+// PoolIDFor24 returns the identifier of the /24 that contains an address.
 //
-// The integer form of the address is used, which is exactly what
-// PoolIDFromCIDR returns for a /32. That keeps PoolID unique per IP, so an
-// address that arrived from DNS (rather than from a range sample) still gets a
-// stable identity and its own MaxPerPool budget instead of all sharing one.
+// The /24 is the unit everything is keyed by: it is what the traversal walks,
+// and it is small enough to say something about how its addresses behave.
+func PoolIDFor24(v uint32) PoolID { return PoolID(v &^ 0xff) }
+
+// PoolIDFromIP returns the /24 identifier for an arbitrary IP, including one
+// that arrived from DNS rather than from the block list.
 func PoolIDFromIP(ip net.IP) PoolID {
 	ip4 := ip.To4()
 	if ip4 == nil {
 		return 0
 	}
-	return PoolID(uint32(ip4[0])<<24 | uint32(ip4[1])<<16 | uint32(ip4[2])<<8 | uint32(ip4[3]))
+	return PoolIDFor24(toUint32(ip4))
 }
 
-// PoolIDForIP maps a textual IP onto the address pool that contains it, falling
-// back to the IP's own value when no published range covers it.
+// PoolIDForIP maps a textual IP onto its /24.
 //
-// The longest matching prefix wins, so a nested range cannot shadow the pool an
-// address was actually sampled from.
+// Every address gets one, whether or not it came from the measured block list:
+// the /24 is the unit of identity and of the per-block saying "how do these
+// addresses behave", not a property of the list.
 func PoolIDForIP(ip string) PoolID {
 	parsed := net.ParseIP(ip).To4()
 	if parsed == nil {
 		return 0
 	}
-
-	best := PoolID(0)
-	bestOnes := -1
-	for _, ap := range AddressPools() {
-		if !ap.CIDR.Contains(parsed) {
-			continue
-		}
-		ones, _ := ap.CIDR.Mask.Size()
-		if ones > bestOnes {
-			best, bestOnes = ap.ID, ones
-		}
-	}
-	if bestOnes >= 0 {
-		return best
-	}
-	return PoolIDFromIP(parsed)
+	return PoolIDFor24(toUint32(parsed))
 }

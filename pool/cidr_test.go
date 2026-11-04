@@ -5,48 +5,31 @@ import (
 	"testing"
 )
 
-func TestPoolIDFromCIDR(t *testing.T) {
+func TestPoolIDIsTheSlash24(t *testing.T) {
 	cases := []struct {
 		cidr string
 		want PoolID
 	}{
-		{"104.16.0.0/12", ipToID("104.16.0.0")},
-		{"198.41.128.0/17", ipToID("198.41.128.0")},
-		{"131.0.72.0/22", ipToID("131.0.72.0")},
+		{"104.16.7.200", ipToID("104.16.7.0")},
+		{"198.41.200.9", ipToID("198.41.200.0")},
+		{"131.0.72.255", ipToID("131.0.72.0")},
 	}
 
 	for _, c := range cases {
-		_, ipnet, err := net.ParseCIDR(c.cidr)
-		if err != nil {
-			t.Fatalf("%s: %v", c.cidr, err)
-		}
-		if got := PoolIDFromCIDR(ipnet); got != c.want {
-			t.Errorf("PoolIDFromCIDR(%s) = %d, want %d", c.cidr, got, c.want)
+		if got := PoolIDForIP(c.cidr); got != c.want {
+			t.Errorf("PoolIDForIP(%s) = %d, want %d", c.cidr, got, c.want)
 		}
 	}
 }
 
-// Two different CIDRs must not collide on an ID.
-func TestPoolIDUniqueness(t *testing.T) {
-	seen := map[PoolID]string{}
-	for _, cidr := range cfCIDRs {
-		_, ipnet, err := net.ParseCIDR(cidr)
-		if err != nil {
-			t.Fatalf("%s: %v", cidr, err)
-		}
-		id := PoolIDFromCIDR(ipnet)
-		if prev, dup := seen[id]; dup {
-			t.Errorf("collision: %s and %s both → %d", prev, cidr, id)
-		}
-		seen[id] = cidr
+// The /24 is the identity, so two addresses in the same /24 share one and two
+// in adjacent /24s do not.
+func TestPoolIDGroupsBySlash24(t *testing.T) {
+	if PoolIDForIP("104.16.7.1") != PoolIDForIP("104.16.7.254") {
+		t.Fatal("addresses in one /24 got different ids")
 	}
-}
-
-// The ID is the network address, not the first host address.
-func TestPoolIDIsNetworkAddress(t *testing.T) {
-	_, ipnet, _ := net.ParseCIDR("104.16.0.0/12")
-	if got, want := PoolIDFromCIDR(ipnet), ipToID("104.16.0.0"); got != want {
-		t.Fatalf("ID = %d, want network address %d", got, want)
+	if PoolIDForIP("104.16.7.1") == PoolIDForIP("104.16.8.1") {
+		t.Fatal("adjacent /24s collided")
 	}
 }
 
@@ -101,28 +84,30 @@ func TestSampleFromCIDRTooSmall(t *testing.T) {
 	}
 }
 
-// Rebuild AddressPools from the CIDR list and check the sampling contract holds
-// for every one of them.
-func TestAllAddressPoolsSample(t *testing.T) {
-	pools := AddressPools()
-	if len(pools) == 0 {
-		t.Fatal("no address pools")
+// Every measured block must be sampleable, and expanding it to /24s must
+// reproduce exactly the blocks the traversal will walk.
+func TestAllAddressBlocksSample(t *testing.T) {
+	blocks := AddressBlocks()
+	if len(blocks) == 0 {
+		t.Fatal("no address blocks")
 	}
 
-	seen := map[PoolID]bool{}
-	for _, ap := range pools {
-		if seen[ap.ID] {
-			t.Fatalf("duplicate PoolID %d", ap.ID)
-		}
-		seen[ap.ID] = true
-
-		ip, ok := SampleFromCIDR(ap.CIDR)
+	expanded := 0
+	for _, b := range blocks {
+		ip, ok := SampleFromCIDR(b.CIDR)
 		if !ok {
-			t.Fatalf("%s/%d cannot sample", ap.CIDR, ap.ID)
+			t.Fatalf("%s cannot sample", b.CIDR)
 		}
-		if !ap.CIDR.Contains(net.ParseIP(ip)) {
-			t.Fatalf("%s sampled outside its CIDR", ap.CIDR)
+		if !b.CIDR.Contains(net.ParseIP(ip)) {
+			t.Fatalf("%s sampled outside its CIDR", b.CIDR)
 		}
+
+		ones, _ := b.CIDR.Mask.Size()
+		expanded += 1 << (24 - ones)
+	}
+
+	if got := len(Blocks24()); got != expanded {
+		t.Fatalf("Blocks24() = %d, want %d", got, expanded)
 	}
 }
 
@@ -146,21 +131,21 @@ func BenchmarkSampleFromCIDR(b *testing.B) {
 	}
 }
 
-func TestPoolIDForIP(t *testing.T) {
-	// An address inside a published range maps to that range.
-	if got, want := PoolIDForIP("104.16.0.1"), PoolIDFromCIDR(mustCIDR(t, "104.16.0.0/13")); got != want {
+func TestPoolIDForIPIsTheSlash24(t *testing.T) {
+	if got, want := PoolIDForIP("104.16.0.1"), ipToID("104.16.0.0"); got != want {
 		t.Errorf("PoolIDForIP(104.16.0.1) = %d, want %d", got, want)
 	}
-	if got, want := PoolIDForIP("104.24.0.1"), PoolIDFromCIDR(mustCIDR(t, "104.24.0.0/14")); got != want {
-		t.Errorf("PoolIDForIP(104.24.0.1) = %d, want %d", got, want)
+	if got, want := PoolIDForIP("104.24.3.9"), ipToID("104.24.3.0"); got != want {
+		t.Errorf("PoolIDForIP(104.24.3.9) = %d, want %d", got, want)
 	}
 
-	// Outside every published range: the address is its own pool.
-	if got, want := PoolIDForIP("192.0.2.7"), ipToID("192.0.2.7"); got != want {
-		t.Errorf("PoolIDForIP(192.0.2.7) = %d, want its own id %d", got, want)
+	// Outside every measured block the /24 is still the identity: an address
+	// that arrived from DNS is not a special case.
+	if got, want := PoolIDForIP("192.0.2.7"), ipToID("192.0.2.0"); got != want {
+		t.Errorf("PoolIDForIP(192.0.2.7) = %d, want %d", got, want)
 	}
 
-	// Garbage cannot produce a pool at all.
+	// Garbage cannot produce an id at all.
 	if got := PoolIDForIP("not-an-ip"); got != 0 {
 		t.Errorf("PoolIDForIP(garbage) = %d, want 0", got)
 	}
@@ -168,12 +153,12 @@ func TestPoolIDForIP(t *testing.T) {
 
 // The published ranges must not overlap, or an address could be attributed to a
 // pool it was not sampled from.
-func TestPublishedRangesDoNotOverlap(t *testing.T) {
-	pools := AddressPools()
-	for i := 0; i < len(pools); i++ {
-		for j := i + 1; j < len(pools); j++ {
-			if pools[i].CIDR.Contains(pools[j].CIDR.IP) || pools[j].CIDR.Contains(pools[i].CIDR.IP) {
-				t.Errorf("%s and %s overlap", pools[i].CIDR, pools[j].CIDR)
+func TestMeasuredBlocksDoNotOverlap(t *testing.T) {
+	blocks := AddressBlocks()
+	for i := 0; i < len(blocks); i++ {
+		for j := i + 1; j < len(blocks); j++ {
+			if blocks[i].CIDR.Contains(blocks[j].CIDR.IP) || blocks[j].CIDR.Contains(blocks[i].CIDR.IP) {
+				t.Errorf("%s and %s overlap", blocks[i].CIDR, blocks[j].CIDR)
 			}
 		}
 	}
