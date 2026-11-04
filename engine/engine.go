@@ -490,6 +490,24 @@ func (e *Engine) patrolSpeed(ctx context.Context) {
 		}
 		e.measureSpeed(ctx, entry.PoolID, entry.IP)
 	}
+
+	// Top up from the best latency candidates.
+	//
+	// A speed pool can only lose members otherwise: entries are added when a
+	// newcomer improves the latency pool, and a converged pool rarely does. On a
+	// measured deployment that left the pool drifting from 8 members to 6 with
+	// nothing able to replace them — a pool that only shrinks is not maintained.
+	// Two Top-N is a bounded six probes, and it is the part of the latency pool
+	// most likely to be fast in absolute terms anyway.
+	if e.speed.Len() >= e.cfg.Speed.Capacity {
+		return
+	}
+	for _, entry := range e.latency.TopN(2 * e.cfg.TopN) {
+		if ctx.Err() != nil || !e.networkUp() {
+			return
+		}
+		e.measureSpeed(ctx, entry.PoolID, entry.IP)
+	}
 }
 
 // --- measurement plumbing ---

@@ -717,3 +717,28 @@ func (p *improvingProber) Latency(ctx context.Context, ip string, timeout time.D
 func (p *improvingProber) Speed(ctx context.Context, ip string, dur time.Duration) (float64, bool) {
 	return 1 << 20, true
 }
+
+// The speed pool is fed by newcomers improving the latency pool, which a
+// converged pool rarely does — so a patrol also tops it up from the best
+// latency candidates, or it only ever shrinks.
+func TestPatrolTopsUpTheSpeedPool(t *testing.T) {
+	f := newFake()
+	f.setAll(20*time.Millisecond, 2<<20)
+
+	e, _ := New(Config{SeedCount: 4, SpeedSeedCount: 1, TopN: 2, Speed: pool.Config{Capacity: 8}}, f, nil)
+	if err := e.Initialize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start with a nearly empty speed pool, as a converged deployment drifts to.
+	e.speed = pool.New(e.cfg.Speed)
+	if e.speed.Len() != 0 {
+		t.Fatal("speed pool should start empty here")
+	}
+
+	e.patrolSpeed(context.Background())
+
+	if e.speed.Len() == 0 {
+		t.Fatal("patrol left the speed pool empty: nothing refills it")
+	}
+}
