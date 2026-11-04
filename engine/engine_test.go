@@ -681,3 +681,39 @@ func (r *recordingProber) Latency(ctx context.Context, ip string, timeout time.D
 func (r *recordingProber) Speed(ctx context.Context, ip string, dur time.Duration) (float64, bool) {
 	return r.inner.Speed(ctx, ip, dur)
 }
+
+// Patience can be extended by a stream of improvements, so the sweep needs a
+// ceiling of its own: it never probes more than one full cycle.
+func TestSweepNeverExceedsOneCycle(t *testing.T) {
+	f := newFake()
+	// Strictly improving: every probe beats the previous worst, which keeps
+	// resetting the patience counter.
+	var n atomic.Int32
+	improving := &improvingProber{f: f, n: &n}
+
+	blocks := []uint32{0x0a000000, 0x0a000100, 0x0a000200, 0x0a000300}
+	e, _ := New(Config{Intensity: 4, Latency: pool.Config{Capacity: 2}, Seed: 5}, improving, nil)
+	e.traversal = pool.NewTraversalFromBlocks(blocks, 5)
+
+	e.Sweep(context.Background())
+
+	// 4 blocks x 252 offsets is the most a sweep may probe.
+	if got, limit := int(f.latencyCall.Load()), 4*252; got > limit {
+		t.Fatalf("sweep probed %d, ceiling is %d", got, limit)
+	}
+}
+
+type improvingProber struct {
+	f *fakeProber
+	n *atomic.Int32
+}
+
+func (p *improvingProber) Latency(ctx context.Context, ip string, timeout time.Duration) (time.Duration, bool) {
+	// Each probe slightly faster than the last: always an improvement.
+	d := time.Duration(p.n.Add(1)) * time.Microsecond
+	return d, true
+}
+
+func (p *improvingProber) Speed(ctx context.Context, ip string, dur time.Duration) (float64, bool) {
+	return 1 << 20, true
+}

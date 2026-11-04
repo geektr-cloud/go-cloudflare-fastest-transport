@@ -212,6 +212,7 @@ type Engine struct {
 
 	traversal *pool.Traversal
 	probes    *probeGate
+	speedMu   sync.Mutex
 
 	mu         sync.Mutex
 	transports map[string]*transportEntry
@@ -328,6 +329,10 @@ func (e *Engine) Sweep(ctx context.Context) int {
 	}
 
 	patience := e.patience()
+	// Patience can be extended indefinitely by a stream of improvements, so it
+	// needs a ceiling: one full cycle over the block list. A sweep may stop
+	// early or run to one pass, never further.
+	ceiling := e.traversal.Blocks()
 	start := time.Now()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -344,7 +349,7 @@ func (e *Engine) Sweep(ctx context.Context) int {
 
 	for {
 		mu.Lock()
-		full := stall >= patience
+		full := stall >= patience || probed >= ceiling
 		mu.Unlock()
 		if full || ctx.Err() != nil {
 			break
@@ -525,7 +530,14 @@ func (e *Engine) recordLatency(m measurement) bool {
 }
 
 // measureSpeed probes one IP and admits the result. Reports whether it landed.
+//
+// Serialised: a speed probe saturates the link, so two running together measure
+// each other rather than the edges. The sweep is concurrent in latency probes,
+// which is why this needs a lock rather than an assumption.
 func (e *Engine) measureSpeed(ctx context.Context, id pool.PoolID, ip string) bool {
+	e.speedMu.Lock()
+	defer e.speedMu.Unlock()
+
 	speed, ok := e.prober.Speed(ctx, ip, e.cfg.SpeedProbeDuration)
 	if !ok || !e.networkUp() {
 		return false
