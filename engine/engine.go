@@ -370,7 +370,7 @@ func (e *Engine) Sweep(ctx context.Context) int {
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			improved := e.probeAddress(ctx, id, ip)
+			improved := e.probeAddress(ctx, id, ip, false)
 
 			mu.Lock()
 			if improved {
@@ -412,12 +412,19 @@ func (e *Engine) probeNext(ctx context.Context) bool {
 	if !ok {
 		return false
 	}
-	return e.probeAddress(ctx, id, ip)
+	return e.probeAddress(ctx, id, ip, true)
 }
 
 // probeAddress measures one address, admits it and reports whether the pool got
 // better for it.
-func (e *Engine) probeAddress(ctx context.Context, id pool.PoolID, ip string) bool {
+//
+// withSpeed probes throughput as well, whatever the latency result did. The
+// steady state does that for every address it visits, which is how the speed
+// pool is fed by discovery rather than only by patrol; the sweep does it only
+// for a newcomer that lands near the top, because a sweep probes thousands of
+// addresses and a speed probe costs a second of the link rather than a round
+// trip.
+func (e *Engine) probeAddress(ctx context.Context, id pool.PoolID, ip string, withSpeed bool) bool {
 	release, ok := e.probes.acquire(ctx)
 	if !ok {
 		return false
@@ -435,9 +442,8 @@ func (e *Engine) probeAddress(ctx context.Context, id pool.PoolID, ip string) bo
 
 	after, worstAfter := e.latency.Stats()
 	improved := after > before || worstAfter > worstBefore
-	if improved && e.isTopOfThePool(id, ip) {
-		// A newcomer good enough to matter is worth a throughput measurement;
-		// this is how the speed pool fills without a separate schedule.
+
+	if withSpeed || (improved && e.isTopOfThePool(id, ip)) {
 		e.measureSpeed(ctx, id, ip)
 	}
 	return improved
@@ -488,7 +494,7 @@ func (e *Engine) patrolSpeed(ctx context.Context) {
 		if ctx.Err() != nil || !e.networkUp() {
 			return
 		}
-		e.measureSpeed(ctx, entry.PoolID, entry.IP)
+		e.measureSpeedUngated(ctx, entry.PoolID, entry.IP)
 	}
 
 	// Top up from the best latency candidates.
@@ -506,7 +512,7 @@ func (e *Engine) patrolSpeed(ctx context.Context) {
 		if ctx.Err() != nil || !e.networkUp() {
 			return
 		}
-		e.measureSpeed(ctx, entry.PoolID, entry.IP)
+		e.measureSpeedUngated(ctx, entry.PoolID, entry.IP)
 	}
 }
 
@@ -553,6 +559,18 @@ func (e *Engine) recordLatency(m measurement) bool {
 // each other rather than the edges. The sweep is concurrent in latency probes,
 // which is why this needs a lock rather than an assumption.
 func (e *Engine) measureSpeed(ctx context.Context, id pool.PoolID, ip string) bool {
+	release, ok := e.probes.acquire(ctx)
+	if !ok {
+		return false
+	}
+	defer release()
+
+	return e.measureSpeedUngated(ctx, id, ip)
+}
+
+// measureSpeedUngated is measureSpeed for callers that already hold the probe
+// gate — a patrol, whose whole pass is exclusive.
+func (e *Engine) measureSpeedUngated(ctx context.Context, id pool.PoolID, ip string) bool {
 	e.speedMu.Lock()
 	defer e.speedMu.Unlock()
 

@@ -742,3 +742,62 @@ func TestPatrolTopsUpTheSpeedPool(t *testing.T) {
 		t.Fatal("patrol left the speed pool empty: nothing refills it")
 	}
 }
+
+// Steady-state recruiting probes throughput for every address it visits, so the
+// speed pool is fed by discovery and not only by patrol.
+func TestRecruitMeasuresSpeedForEveryAddress(t *testing.T) {
+	f := newFake()
+	f.setAll(20*time.Millisecond, 1<<20)
+
+	e, _ := New(Config{SeedCount: 2, Latency: pool.Config{Capacity: 2}}, f, nil)
+	if err := e.Initialize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Fill the latency pool with unbeatable entries, so the next recruiter can
+	// only be a non-improvement — and must still be speed-probed.
+	for i := 0; i < 2; i++ {
+		e.latency.Push(pool.ScoredIP{PoolID: pool.PoolID(0x0a000000 + i<<8), IP: fmt.Sprintf("10.0.%d.2", i), Score: 1e6})
+	}
+	f.speedCall.Store(0)
+
+	e.Recruit(context.Background())
+
+	if got := f.speedCall.Load(); got != 1 {
+		t.Fatalf("%d speed probes for one recruit, want 1", got)
+	}
+}
+
+// A speed probe must not run while a patrol holds the gate: two throughput
+// measurements on one link measure each other.
+func TestRecruitSpeedProbeWaitsForPatrol(t *testing.T) {
+	f := newFake()
+	f.setAll(10*time.Millisecond, 1<<20)
+
+	e, _ := New(Config{SeedCount: 1, LatencyConcurrency: 2}, f, nil)
+	if err := e.Initialize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if !e.probes.beginPatrol(context.Background()) {
+		t.Fatal("could not take the gate")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.Recruit(context.Background())
+	}()
+
+	select {
+	case <-done:
+		t.Fatal("recruit finished while a patrol held the gate")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	e.probes.endPatrol()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("recruit never finished after the patrol released the gate")
+	}
+}
