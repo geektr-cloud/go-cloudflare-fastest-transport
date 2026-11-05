@@ -466,13 +466,20 @@ func (e *Engine) isTopOfThePool(id pool.PoolID, ip string) bool {
 // capacity, so the cost is small, and a sampled patrol would leave stale scores
 // competing against fresh ones. Discovery belongs to Scan and Recruit.
 func (e *Engine) Patrol(ctx context.Context) {
+	e.patrolOnce(ctx, func(ctx context.Context) {
+		e.patrolLatency(ctx)
+		e.patrolSpeed(ctx)
+	})
+}
+
+// patrolOnce runs one patrol body under the exclusive gate.
+func (e *Engine) patrolOnce(ctx context.Context, body func(context.Context)) {
 	if !e.probes.beginPatrol(ctx) {
 		return
 	}
 	defer e.probes.endPatrol()
 
-	e.patrolLatency(ctx)
-	e.patrolSpeed(ctx)
+	body(ctx)
 	e.pruneTransports()
 }
 
@@ -659,8 +666,11 @@ func (e *Engine) Start(ctx context.Context) {
 		interval time.Duration
 		run      func(context.Context)
 	}{
-		{e.cfg.PatrolLatencyInterval, e.Patrol},
-		{e.cfg.PatrolSpeedInterval, e.Patrol},
+		// One half of the patrol per timer. Registering Patrol() twice — which
+		// is what a merge once did — runs both halves on the shorter interval,
+		// and a speed patrol is the most expensive thing here.
+		{e.cfg.PatrolLatencyInterval, func(ctx context.Context) { e.patrolOnce(ctx, e.patrolLatency) }},
+		{e.cfg.PatrolSpeedInterval, func(ctx context.Context) { e.patrolOnce(ctx, e.patrolSpeed) }},
 		{e.cfg.SnapshotInterval, func(context.Context) { e.saveSnapshot() }},
 	}
 	for _, l := range loops {

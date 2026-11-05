@@ -801,3 +801,36 @@ func TestRecruitSpeedProbeWaitsForPatrol(t *testing.T) {
 		t.Fatal("recruit never finished after the patrol released the gate")
 	}
 }
+
+// Each patrol half runs on its own timer. Registering Patrol twice — the shape
+// a merge once produced — ran the speed patrol, the most expensive thing here,
+// on the latency interval too.
+func TestPatrolHalvesRunOnTheirOwnTimers(t *testing.T) {
+	f := newFake()
+	f.setAll(10*time.Millisecond, 1<<20)
+
+	e, _ := New(Config{
+		SeedCount:             2,
+		SpeedSeedCount:        1,
+		PatrolLatencyInterval: time.Hour,
+		PatrolSpeedInterval:   time.Hour,
+		SnapshotInterval:      time.Hour,
+	}, f, nil)
+	if err := e.Initialize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run the latency half only.
+	f.speedCall.Store(0)
+	e.patrolOnce(context.Background(), e.patrolLatency)
+	if got := f.speedCall.Load(); got != 0 {
+		t.Fatalf("latency patrol took %d speed probes", got)
+	}
+
+	// And the speed half alone.
+	f.latencyCall.Store(0)
+	e.patrolOnce(context.Background(), e.patrolSpeed)
+	if got := f.latencyCall.Load(); got != 0 {
+		t.Fatalf("speed patrol took %d latency probes", got)
+	}
+}
