@@ -67,7 +67,9 @@ it supplies the recovery measurement without a second probing system.
 Selection filters quarantine and request-local exclusions **inside Top-N**. It
 never reaches a lower-ranked member to avoid an exclusion. A request context can
 carry `Edge` exclusions and a `SelectionObserver`; the observer receives a value
-containing `PoolID` and `IP`, and an observer panic is recovered.
+containing `PoolID` and `IP`. Observers compose in registration order, each
+callback panic is recovered independently, and a nil observer disables
+observation on the returned context.
 
 An ordinary empty pool retains DNS fallback. If a request carries exclusions and
 every Top-N member is excluded or quarantined, selection returns

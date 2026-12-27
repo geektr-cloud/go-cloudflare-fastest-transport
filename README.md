@@ -45,7 +45,8 @@ disable quarantine but not score penalties. `QuarantinedEdges` and
 Retrying consumers can use these request-context APIs:
 
 - `engine.WithSelectionObserver` receives an `engine.Edge` value copy after
-  selection; observer panics do not affect the request.
+  selection; repeated registrations compose in order, a nil observer disables
+  observation on the returned context, and each callback panic is isolated.
 - `engine.WithExcludedEdges` excludes selected identities inside Top-N. It never
   selects a lower-ranked edge.
 - `engine.ErrNoAvailableEdge` reports that exclusions and quarantine exhausted

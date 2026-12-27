@@ -92,6 +92,25 @@ func TestSelectionObserverReceivesSelectedEdge(t *testing.T) {
 	}
 }
 
+func TestSelectionObserversComposeInRegistrationOrder(t *testing.T) {
+	edge := Edge{PoolID: 7, IP: "192.0.2.1"}
+	calls := []string{}
+	ctx := context.Background()
+	for _, name := range []string{"first", "second", "third"} {
+		ctx = WithSelectionObserver(ctx, func(selected Edge) {
+			if selected != edge {
+				t.Errorf("observer received %+v, want %+v", selected, edge)
+			}
+			calls = append(calls, name)
+		})
+	}
+
+	observeSelection(ctx, edge)
+	if got := strings.Join(calls, ","); got != "first,second,third" {
+		t.Fatalf("observer calls = %q, want registration order", got)
+	}
+}
+
 func TestSelectionObserverPanicIsolated(t *testing.T) {
 	_, tr := newFakeEdgeTransport(t, Config{}, nil, func() *http.Response {
 		return &http.Response{
@@ -100,10 +119,60 @@ func TestSelectionObserverPanicIsolated(t *testing.T) {
 			Body:          io.NopCloser(strings.NewReader("ok")),
 		}
 	})
+	calls := []string{}
 	ctx := WithSelectionObserver(context.Background(), func(Edge) {
+		calls = append(calls, "before")
+	})
+	ctx = WithSelectionObserver(ctx, func(Edge) {
 		panic("observer bug")
+	})
+	ctx = WithSelectionObserver(ctx, func(Edge) {
+		calls = append(calls, "after")
 	})
 	if err := readResponseBody(t, tr, newRequest(t).WithContext(ctx)); err != nil {
 		t.Fatalf("observer panic affected the request: %v", err)
+	}
+	if got := strings.Join(calls, ","); got != "before,after" {
+		t.Fatalf("observer calls = %q, want panic isolated from other observers", got)
+	}
+}
+
+func TestSelectionObserverNilDisablesObservation(t *testing.T) {
+	calls := []string{}
+	parent := WithSelectionObserver(context.Background(), func(Edge) {
+		calls = append(calls, "parent")
+	})
+	disabled := WithSelectionObserver(parent, nil)
+	reenabled := WithSelectionObserver(disabled, func(Edge) {
+		calls = append(calls, "child")
+	})
+
+	observeSelection(disabled, Edge{})
+	observeSelection(parent, Edge{})
+	observeSelection(reenabled, Edge{})
+	if got := strings.Join(calls, ","); got != "parent,child" {
+		t.Fatalf("observer calls = %q, want nil to disable only the derived context", got)
+	}
+}
+
+func TestSelectionObserverDerivedContextDoesNotOverrideParent(t *testing.T) {
+	calls := []string{}
+	parent := WithSelectionObserver(context.Background(), func(Edge) {
+		calls = append(calls, "parent")
+	})
+	derived, cancel := context.WithCancel(parent)
+	defer cancel()
+	derived = WithSelectionObserver(derived, func(Edge) {
+		calls = append(calls, "derived")
+	})
+	sibling := WithSelectionObserver(parent, func(Edge) {
+		calls = append(calls, "sibling")
+	})
+
+	observeSelection(parent, Edge{})
+	observeSelection(derived, Edge{})
+	observeSelection(sibling, Edge{})
+	if got := strings.Join(calls, ","); got != "parent,parent,derived,parent,sibling" {
+		t.Fatalf("observer calls = %q, want inherited observers and isolated branches", got)
 	}
 }
