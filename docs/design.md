@@ -136,7 +136,26 @@ request during a local outage is an observation about the local network.
 
 Penalty is deliberately not a counter. One number is one thing that can be
 wrong; a counter plus a score is two representations of the same fact that can
-disagree (ADR-0003).
+disagree (ADR-0003). Response-body failures are the narrow exception: they add
+bounded, engine-local quarantine state under ADR-0019 without putting clocks or
+health fields into the pool.
+
+### Body failure and quarantine
+
+A successful `RoundTrip` wraps the response body with the selected `ScoredIP`.
+A non-cancellation read error, or an `EOF` before a known body length, applies
+one ordinary penalty and records one body failure. Two failures for the same
+`(PoolID, IP)` inside the default five-minute sliding window quarantine it for
+fifteen minutes. A closed network gate discards both the penalty and the
+failure observation.
+
+Quarantine filters selection without removing the pool member. Patrol keeps
+measuring it. A successful probe accepted by the pool before expiry updates its
+score but does not release it; an accepted probe after expiry does. A
+below-floor or capacity-rejected probe never releases it. Time alone never
+releases an edge, and a closed-gate measurement cannot recover it. The health
+component is bounded and uses an injected clock, not per-edge timers. See
+[ADR-0019](adr/0019-body-failure-quarantine.md).
 
 ## Selection
 
@@ -144,6 +163,14 @@ disagree (ADR-0003).
 uniformly at random among them per request. Randomness inside Top-N keeps load
 spread across equally-good IPs and avoids every process in a fleet picking the
 same one.
+
+Quarantine and request-local exclusions filter this Top-N set; selection never
+widens it. `WithSelectionObserver` reports the selected `Edge` value, and
+`WithExcludedEdges` supports a caller's bounded retry. When exclusions rule out
+all of Top-N, `RoundTrip` returns `ErrNoAvailableEdge` instead of silently using
+DNS. An actually empty pool retains DNS fallback. Observer panics are isolated
+from requests, and `QuarantinedEdges` exposes value snapshots for diagnostics.
+These are library APIs; relay retry integration is separate.
 
 ## URLs
 
@@ -189,5 +216,3 @@ while writing the code:
 - Whether `Pool` uses `container/heap` or a sorted-slice-with-index. Capacity is
   small (tens of entries); a slice with a `map[(PoolID,IP)]int` index is simpler
   and its O(n) insert is irrelevant at this size.
-- How `Engine` surfaces observations to callers — a callback, a metrics struct,
-  or nothing (the consumer reads `Pool.All()`).

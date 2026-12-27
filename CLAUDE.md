@@ -51,7 +51,11 @@ undo the redesign.
   latency probe, but a pool cannot be switched to on the first request that needs
   it (ADR-0012). A transport with no member routes by DNS rather than failing the
   request (ADR-0011). Candidate snapshots persist the pools' TopN hourly and on
-  `Close()` (ADR-0008).
+  `Close()` (ADR-0008). Response-body failures add bounded, engine-local
+  quarantine: two failures in five minutes exclude an edge for fifteen minutes,
+  and only a successful post-expiry probe accepted by the pool releases it
+  (ADR-0019). Request contexts expose selected-edge observation and Top-N-local
+  retry exclusions; relay integration is separate.
 
 ## Key Design Decisions
 

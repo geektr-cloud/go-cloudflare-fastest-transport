@@ -119,3 +119,18 @@ fails. A penalty is an *observation*, so it is discarded when the network gate
 is closed — otherwise an outage on this host would silently demote every
 healthy IP.
 _Avoid_: error count, failure counter
+
+**Body failure**:
+A non-cancellation error while reading a selected edge's response body, or an
+`EOF` before its known body length. One response contributes at most one body
+failure. HTTP status and downstream digest or cache errors are not body
+failures.
+_Avoid_: request failure, origin error
+
+**Edge quarantine**:
+Temporary exclusion of one `(address pool, IP)` from transport selection after
+body failures within a sliding window. Expiry does not itself end quarantine;
+a later successful probe accepted by the pool does. This is engine-local
+observation state, not a pool score, a global ban, or a consecutive-failure
+counter.
+_Avoid_: ban, cooldown, removal

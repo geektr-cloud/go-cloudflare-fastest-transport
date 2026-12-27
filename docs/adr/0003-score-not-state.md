@@ -9,7 +9,7 @@ State machines were the obvious alternative and we rejected them: network
 quality is non-stationary on a scale of minutes (office-hours congestion in one
 interconnect, evening peak in another), so any explicit state needs its own
 timers, its own escape hatch, and its own way of being wrong. A score that
-decays on failure and recovers on the next successful probe gets both behaviours
+decays on failure and recovers on the next accepted probe gets both behaviours
 from one number, and a failed IP leaves the Top-N on its own.
 
 ## Consequences
@@ -27,3 +27,8 @@ from one number, and a failed IP leaves the Top-N on its own.
   and nothing to grow unbounded.
 - There is no separate failure counter to keep consistent with the score, so
   there is exactly one number that can be wrong.
+
+*Amended for response-body failures by [ADR-0019](0019-body-failure-quarantine.md):
+that narrow case adds bounded engine-local quarantine, requires a post-expiry
+successful probe accepted by the pool for recovery, and leaves the pool itself
+score-only.*

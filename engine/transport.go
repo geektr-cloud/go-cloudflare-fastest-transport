@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -26,6 +27,9 @@ type transportEntry struct {
 type Transport struct {
 	e    *Engine
 	pool *pool.Pool
+
+	// roundTrip is a test seam; production uses the cached per-IP transport.
+	roundTrip func(pool.ScoredIP, *http.Request) (*http.Response, error)
 }
 
 // LatencyTransport selects from the low-latency pool.
@@ -40,36 +44,90 @@ func (e *Engine) SpeedTransport() *Transport {
 
 var _ http.RoundTripper = (*Transport)(nil)
 
+var errEmptyTransportPool = errors.New("engine: empty transport pool")
+
 // RoundTrip implements http.RoundTripper.
 func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
-	entry, ok := t.selectIP()
-	if !ok {
-		// Nothing measured yet, or nothing on this path is reachable. Routing by
-		// DNS is slower than routing through a chosen edge, but it works, and the
-		// alternative is the relay returning 502 for every request until a pool
-		// fills — turning a measurement gap into an outage. A domestic path can
-		// legitimately have no candidate above the floor for a while.
+	entry, err := t.selectIPForContext(req.Context())
+	if errors.Is(err, errEmptyTransportPool) {
+		// Nothing measured yet, or every ordinary candidate is quarantined.
+		// Routing by DNS is slower than routing through a chosen edge, but it
+		// works, and the alternative is turning a measurement gap into an outage.
 		return t.e.plainTransport().RoundTrip(req)
 	}
-
-	resp, err := t.e.transportFor(entry.IP).RoundTrip(req)
 	if err != nil {
-		t.penalize(entry)
 		return nil, err
+	}
+
+	observeSelection(req.Context(), Edge{PoolID: entry.PoolID, IP: entry.IP})
+
+	var resp *http.Response
+	if t.roundTrip != nil {
+		resp, err = t.roundTrip(entry, req)
+	} else {
+		resp, err = t.e.transportFor(entry.IP).RoundTrip(req)
+	}
+	if err != nil {
+		if req.Context().Err() == nil {
+			t.penalize(entry)
+		}
+		return nil, err
+	}
+	if resp != nil && resp.Body != nil {
+		contentLength := resp.ContentLength
+		if !allowsResponseBody(req.Method, resp.StatusCode) {
+			// These responses can describe a representation's length while having
+			// no message body, so an immediate EOF is complete rather than early.
+			contentLength = -1
+		}
+		resp.Body = &observedBody{
+			body:          resp.Body,
+			ctx:           req.Context(),
+			contentLength: contentLength,
+			onFailure: func() {
+				t.bodyFailed(entry)
+			},
+		}
 	}
 	return resp, nil
 }
 
-// selectIP picks one of the top-scoring IPs at random.
+// selectIP keeps the package's diagnostic selection helper unchanged.
 func (t *Transport) selectIP() (pool.ScoredIP, bool) {
+	entry, err := t.selectIPForContext(context.Background())
+	return entry, err == nil
+}
+
+// selectIPForContext picks within Top-N after applying retry exclusions and
+// quarantine. It never widens the candidate set to make a selection possible.
+func (t *Transport) selectIPForContext(ctx context.Context) (pool.ScoredIP, error) {
 	top := t.pool.TopN(t.e.cfg.TopN)
 	if len(top) == 0 {
-		return pool.ScoredIP{}, false
+		return pool.ScoredIP{}, errEmptyTransportPool
 	}
-	if len(top) == 1 {
-		return top[0], true
+
+	excluded := excludedEdges(ctx)
+	eligible := make([]pool.ScoredIP, 0, len(top))
+	for _, entry := range top {
+		edge := Edge{PoolID: entry.PoolID, IP: entry.IP}
+		if _, skip := excluded[edge]; skip {
+			continue
+		}
+		if t.e.health.quarantined(keyFor(entry)) {
+			continue
+		}
+		eligible = append(eligible, entry)
 	}
-	return top[rand.IntN(len(top))], true
+	if len(eligible) == 0 {
+		if len(excluded) > 0 {
+			return pool.ScoredIP{}, ErrNoAvailableEdge
+		}
+		return pool.ScoredIP{}, errEmptyTransportPool
+	}
+	if len(eligible) == 1 {
+		return eligible[0], nil
+	}
+	return eligible[rand.IntN(len(eligible))], nil
 }
 
 // penalize lowers an IP's score for a failed request.
@@ -81,6 +139,16 @@ func (t *Transport) penalize(entry pool.ScoredIP) {
 	if !t.e.networkUp() {
 		return
 	}
+	t.pool.Penalize(entry.PoolID, entry.IP, t.e.cfg.Penalty)
+}
+
+// bodyFailed applies the ordinary score penalty and records the separate
+// sliding-window observation that can lead to quarantine.
+func (t *Transport) bodyFailed(entry pool.ScoredIP) {
+	if !t.e.networkUp() {
+		return
+	}
+	t.e.health.recordFailure(keyFor(entry), t.e.edgeHeld)
 	t.pool.Penalize(entry.PoolID, entry.IP, t.e.cfg.Penalty)
 }
 

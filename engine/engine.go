@@ -45,6 +45,13 @@ const (
 	DefaultSpeedMinScore   = 64 << 10
 )
 
+// Defaults for body-failure tracking and edge quarantine.
+const (
+	DefaultFailureWindow    = 5 * time.Minute
+	DefaultFailureThreshold = 2
+	DefaultQuarantine       = 15 * time.Minute
+)
+
 // MaxPatrolIntensity caps how far a patrol may scale past the pre-rewrite
 // candidate volume.
 //
@@ -61,6 +68,11 @@ var (
 
 	// ErrNetworkDown means the gate stayed closed for the whole wait.
 	ErrNetworkDown = errors.New("engine: local network is not reachable")
+
+	// ErrNoAvailableEdge means every member of Top-N was excluded or
+	// quarantined for a request that carries retry exclusions. Unlike an empty
+	// pool, this must not fall back to DNS and silently reuse a failed edge.
+	ErrNoAvailableEdge = errors.New("engine: no available edge")
 )
 
 // Prober measures one IP. *probe.Prober implements it; tests substitute fakes.
@@ -91,6 +103,25 @@ type Config struct {
 
 	// Penalty multiplies an IP's score when a request through it fails.
 	Penalty float64
+
+	// FailureWindow is the sliding window in which body failures count toward
+	// quarantine. Zero uses five minutes; a negative duration disables
+	// quarantine while leaving the ordinary score penalty enabled.
+	FailureWindow time.Duration
+
+	// FailureThreshold is how many body failures inside FailureWindow trigger
+	// quarantine. Zero uses two. Any other value below one is invalid.
+	FailureThreshold int
+
+	// Quarantine is how long an edge remains ineligible before a successful
+	// probe may release it. Zero uses fifteen minutes; a negative duration
+	// disables quarantine while leaving the ordinary score penalty enabled.
+	// Expiry alone never returns an edge to selection.
+	Quarantine time.Duration
+
+	// Now supplies the body-failure component's clock. Nil uses time.Now.
+	// Tests can inject a deterministic clock; no per-edge timers are started.
+	Now func() time.Time
 
 	// SeedCount is how many latency results initialization gathers before it
 	// stops; SpeedSeedCount is how many of the best it then speed-probes.
@@ -173,6 +204,18 @@ func (c *Config) applyDefaults() {
 	if c.Penalty <= 0 || c.Penalty >= 1 {
 		c.Penalty = 0.5
 	}
+	if c.FailureWindow == 0 {
+		c.FailureWindow = DefaultFailureWindow
+	}
+	if c.FailureThreshold == 0 {
+		c.FailureThreshold = DefaultFailureThreshold
+	}
+	if c.Quarantine == 0 {
+		c.Quarantine = DefaultQuarantine
+	}
+	if c.Now == nil {
+		c.Now = time.Now
+	}
 	if c.SeedCount <= 0 {
 		c.SeedCount = 10
 	}
@@ -209,6 +252,7 @@ type Engine struct {
 
 	latency *pool.Pool
 	speed   *pool.Pool
+	health  *edgeHealth
 
 	traversal *pool.Traversal
 	probes    *probeGate
@@ -224,6 +268,9 @@ type Engine struct {
 func New(cfg Config, p Prober, g *netgate.Gate) (*Engine, error) {
 	if p == nil {
 		return nil, errors.New("engine: nil prober")
+	}
+	if cfg.FailureThreshold < 0 {
+		return nil, errors.New("engine: failure threshold must be positive when set")
 	}
 	cfg.applyDefaults()
 
@@ -242,6 +289,7 @@ func New(cfg Config, p Prober, g *netgate.Gate) (*Engine, error) {
 		probes:     newProbeGate(cfg.LatencyConcurrency),
 		latency:    pool.New(cfg.Latency),
 		speed:      pool.New(cfg.Speed),
+		health:     newEdgeHealth(cfg),
 		transports: make(map[string]*transportEntry),
 	}, nil
 }
@@ -481,6 +529,7 @@ func (e *Engine) patrolOnce(ctx context.Context, body func(context.Context)) {
 
 	body(ctx)
 	e.pruneTransports()
+	e.health.prune(e.edgeHeld)
 }
 
 func (e *Engine) patrolLatency(ctx context.Context) {
@@ -557,7 +606,11 @@ func (e *Engine) recordLatency(m measurement) bool {
 	if !e.networkUp() {
 		return false
 	}
-	return e.latency.Push(pool.ScoredIP{PoolID: m.poolID, IP: m.ip, Score: m.score})
+	held := e.latency.Push(pool.ScoredIP{PoolID: m.poolID, IP: m.ip, Score: m.score})
+	if held && e.networkUp() {
+		e.health.probeSucceeded(healthKey{poolID: m.poolID, ip: m.ip})
+	}
+	return held
 }
 
 // measureSpeed probes one IP and admits the result. Reports whether it landed.
@@ -585,7 +638,11 @@ func (e *Engine) measureSpeedUngated(ctx context.Context, id pool.PoolID, ip str
 	if !ok || !e.networkUp() {
 		return false
 	}
-	return e.speed.Push(pool.ScoredIP{PoolID: id, IP: ip, Score: speed})
+	held := e.speed.Push(pool.ScoredIP{PoolID: id, IP: ip, Score: speed})
+	if held && e.networkUp() {
+		e.health.probeSucceeded(healthKey{poolID: id, ip: ip})
+	}
+	return held
 }
 
 // probeLatency probes targets with LatencyConcurrency workers.

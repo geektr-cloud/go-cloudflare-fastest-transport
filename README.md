@@ -27,6 +27,34 @@ and what DNS says is used as the candidate list
 `pool/` is pure data: no I/O, no goroutines started, no clocks. It is safe to
 use before any of the network-facing packages exist.
 
+## Body failure isolation and retry selection
+
+The engine observes non-cancellation response-body errors and premature EOF for
+the edge selected by each `RoundTrip`. One failure applies the ordinary score
+penalty. Two failures for one `(PoolID, IP)` within five minutes quarantine that
+edge for fifteen minutes. Expiry alone does not restore selection: a successful
+probe accepted by the pool after expiry must confirm recovery. Patrol continues
+to measure quarantined pool members, and a closed network gate discards both
+penalties and recovery measurements.
+
+The defaults are configurable through `engine.Config.FailureWindow`,
+`FailureThreshold` and `Quarantine`. Negative window or quarantine durations
+disable quarantine but not score penalties. `QuarantinedEdges` and
+`IsQuarantined` expose read-only state for diagnostics.
+
+Retrying consumers can use these request-context APIs:
+
+- `engine.WithSelectionObserver` receives an `engine.Edge` value copy after
+  selection; observer panics do not affect the request.
+- `engine.WithExcludedEdges` excludes selected identities inside Top-N. It never
+  selects a lower-ranked edge.
+- `engine.ErrNoAvailableEdge` reports that exclusions and quarantine exhausted
+  Top-N, rather than allowing DNS fallback to reuse a failed edge. A genuinely
+  empty pool keeps its existing DNS fallback.
+
+These hooks are implemented in the library. Relay retry wiring is a separate
+integration step. See [ADR-0019](docs/adr/0019-body-failure-quarantine.md).
+
 ## Try it
 
 ```bash
