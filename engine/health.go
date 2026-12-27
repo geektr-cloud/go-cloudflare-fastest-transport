@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"net/netip"
 	"sort"
 	"sync"
 	"time"
@@ -209,6 +210,26 @@ func (h *edgeHealth) snapshot(held func(healthKey) bool) []EdgeState {
 		return states[i].IP < states[j].IP
 	})
 	return states
+}
+
+// ReportBodyFailure records a definite response-body failure that occurred
+// outside observedBody, such as an outer watchdog detecting insufficient
+// progress after a successful Read. Invalid or empty IPs, edges held by neither
+// transport pool, and reports behind a closed network gate are ignored.
+//
+// Edge does not identify a transport pool. If both pools hold the identity,
+// both scores are penalized while quarantine history records one failure.
+// Callers must not report a failure already observed by observedBody; doing so
+// counts that failure twice.
+func (e *Engine) ReportBodyFailure(edge Edge) {
+	if _, err := netip.ParseAddr(edge.IP); err != nil {
+		return
+	}
+	key := healthKey{poolID: edge.PoolID, ip: edge.IP}
+	if !e.edgeHeld(key) {
+		return
+	}
+	e.bodyFailed(key, e.latency, e.speed)
 }
 
 // QuarantinedEdges returns value snapshots of every quarantined edge, including

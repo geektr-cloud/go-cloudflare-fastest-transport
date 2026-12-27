@@ -51,6 +51,24 @@ the defaults. Zero selects them. A negative window or quarantine duration
 disables quarantine without disabling score penalties; a negative threshold is
 invalid. `Config.Now` injects the clock for deterministic tests.
 
+## Report definite failures outside the body wrapper
+
+An outer relay watchdog can detect `low_progress`, or detect `read_idle` only
+after a successful `Read` returned, without `observedBody` receiving an error.
+`Engine.ReportBodyFailure(edge)` is the reporting seam for those definite body
+failures. It uses the same gate check, health observation and score penalty as
+the wrapper. Timer interruption that closes a pending inner read is already
+attributed by `observedBody`; the caller must not report that failure again.
+More generally, the caller owns duplicate avoidance for every external report.
+
+An invalid or empty IP is a safe no-op. An identity held by neither transport
+pool is also ignored and creates no health state. `Edge` deliberately carries
+no latency/speed transport identifier. If both pools hold the same
+`(PoolID, IP)`, both therefore receive the ordinary penalty while health records
+exactly one failure. Penalizing both is the conservative interpretation of an
+identity-only report; it does not create pool membership or duplicate the
+quarantine observation. Quarantine duration and recovery rules are unchanged.
+
 ## Require a successful, pool-accepted probe after expiry
 
 Quarantine does not end when its timestamp passes. Expiry only makes recovery

@@ -145,11 +145,20 @@ func (t *Transport) penalize(entry pool.ScoredIP) {
 // bodyFailed applies the ordinary score penalty and records the separate
 // sliding-window observation that can lead to quarantine.
 func (t *Transport) bodyFailed(entry pool.ScoredIP) {
-	if !t.e.networkUp() {
+	t.e.bodyFailed(keyFor(entry), t.pool)
+}
+
+// bodyFailed records one health observation and penalizes each supplied pool.
+// The caller selects the pools so an observed transport body affects only its
+// own pool, while an external Edge report affects every pool holding it.
+func (e *Engine) bodyFailed(key healthKey, pools ...*pool.Pool) {
+	if !e.networkUp() {
 		return
 	}
-	t.e.health.recordFailure(keyFor(entry), t.e.edgeHeld)
-	t.pool.Penalize(entry.PoolID, entry.IP, t.e.cfg.Penalty)
+	e.health.recordFailure(key, e.edgeHeld)
+	for _, p := range pools {
+		p.Penalize(key.poolID, key.ip, e.cfg.Penalty)
+	}
 }
 
 // plainTransport is the fallback used while no pool has a member: ordinary DNS

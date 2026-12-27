@@ -42,6 +42,15 @@ The defaults are configurable through `engine.Config.FailureWindow`,
 disable quarantine but not score penalties. `QuarantinedEdges` and
 `IsQuarantined` expose read-only state for diagnostics.
 
+`engine.Engine.ReportBodyFailure(edge)` accepts a definite body failure found by
+an outer consumer, such as a relay watchdog detecting low progress after a
+successful `Read`. Use it only when `observedBody` did not already record that
+failure; the caller is responsible for avoiding duplicate reports. Invalid or
+empty IPs and identities held by neither pool are ignored without creating
+health state. Because `Edge` has no transport-pool kind, a shared identity is
+penalized in both pools but recorded once in quarantine history. Gate handling
+and post-expiry probe recovery are identical to directly observed failures.
+
 Retrying consumers can use these request-context APIs:
 
 - `engine.WithSelectionObserver` receives an `engine.Edge` value copy after
